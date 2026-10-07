@@ -43,6 +43,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useLocation, useNavigate, useParams, useRebasePath } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
+import { EffortSubmitButtons } from "@/components/EffortSubmitButtons";
 import {
   ChatComposer,
   type ComposerKeyIntent,
@@ -4423,12 +4424,15 @@ function ComposerImpl(
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
+  const effortSubmitPending = useRef(false);
+  const [savingSubmitEffort, setSavingSubmitEffort] = useState(false);
+  const submitRoutingMode = useChatStore((s) => s.costControlModeOverride);
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
   }: { resetNativeInputSession?: boolean } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
-    if (composerLockedByBtw) return;
+    if (composerLockedByBtw || effortSubmitPending.current || isReadOnly) return;
     const trimmed = fullText.trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
@@ -4689,6 +4693,33 @@ function ComposerImpl(
         }
         return null;
       });
+    }
+  };
+
+  const submitWithEffort = async (effort: string) => {
+    if (
+      effortSubmitPending.current ||
+      !hasDraft ||
+      disabled ||
+      isReadOnly ||
+      sendDisabledReason !== null ||
+      composerLockedByBtw ||
+      hasPendingElicitation
+    )
+      return;
+    effortSubmitPending.current = true;
+    setSavingSubmitEffort(true);
+    setCommandError(null);
+    try {
+      await useChatStore.getState().setEffort(effort);
+      effortSubmitPending.current = false;
+      if (useChatStore.getState().conversationId === conversationId)
+        submit({ resetNativeInputSession: true });
+    } catch (err) {
+      setCommandError(err instanceof Error ? err.message : "Failed to set effort");
+    } finally {
+      effortSubmitPending.current = false;
+      setSavingSubmitEffort(false);
     }
   };
 
@@ -5147,6 +5178,7 @@ function ComposerImpl(
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
+          readOnly: savingSubmitEffort,
           onChange: (e) => handleTextChange(null, e),
           onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
           onFocus: (e) => {
@@ -5449,6 +5481,49 @@ function ComposerImpl(
                 onTranscript={handleVoiceTranscript}
                 onInterim={handleVoiceInterim}
               />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9 px-2 text-xs md:h-8"
+                title="focus"
+                disabled={
+                  disabled ||
+                  isReadOnly ||
+                  hasPendingElicitation ||
+                  composerLockedByBtw ||
+                  savingSubmitEffort
+                }
+                onClick={() => {
+                  editText(
+                    draft.quotes[0]?.id ?? null,
+                    (text) =>
+                      `We're in a "tight feedback loop" mode. Your task is to implement the smallest solution possible. No extras - no tests, no verification loops, no documentation. This will be done in other sessions.\n\n${text}`,
+                  );
+                  dirtyRef.current = true;
+                  resetCursor();
+                  if (commandError !== null) setCommandError(null);
+                  textareaRef.current?.focus();
+                }}
+              >
+                focus
+              </Button>
+              {showEffort &&
+                !showInterruptButton &&
+                !(costRoutingEligible && submitRoutingMode === "on") && (
+                  <EffortSubmitButtons
+                    levels={effortLevels}
+                    disabled={
+                      !hasDraft ||
+                      disabled ||
+                      isReadOnly ||
+                      unreachable ||
+                      hasPendingElicitation ||
+                      savingSubmitEffort
+                    }
+                    onSubmit={(effort) => void submitWithEffort(effort)}
+                  />
+                )}
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -5462,7 +5537,8 @@ function ComposerImpl(
                             isReadOnly ||
                             sendBlockedOffline ||
                             sendDisabledReason !== null ||
-                            hasPendingElicitation
+                            hasPendingElicitation ||
+                            savingSubmitEffort
                       }
                       title={
                         showInterruptButton

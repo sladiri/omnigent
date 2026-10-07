@@ -110,6 +110,7 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { EffortSubmitButtons } from "@/components/EffortSubmitButtons";
 import { Spinner } from "@/components/ui/spinner";
 import { iconForAgent } from "@/components/agentIcon";
 import claudeCodeLogo from "@/assets/claude-code-logo.svg";
@@ -2656,7 +2657,9 @@ function NewChatLandingContent({
           // the other visit's workspace — drop the marker with it so the
           // seed/retract machinery starts clean for this visit.
           autoSeededBranch: "",
+          costControlMode: null,
         };
+  const projectDraftMismatch = landingDraft !== null && landingDraft.project !== projectParam;
 
   // Restore from storage only without a parked draft. A parked draft with the
   // same text takes over cleanup of the kept copy; a different one (e.g. a
@@ -3155,7 +3158,9 @@ function NewChatLandingContent({
   const [pickedHarness, setPickedHarness] = useState<string | null>(
     () =>
       restoredDraft?.pickedHarness ??
-      readLastHarness(restoredDraft?.pickedAgentId ?? readLastAgentId()),
+      (projectDraftMismatch
+        ? null
+        : readLastHarness(restoredDraft?.pickedAgentId ?? readLastAgentId())),
   );
   // Per-session model + reasoning effort for the claude-native model picker.
   // "" = unselected: nothing is checked and `model_override` / `reasoning_effort`
@@ -5425,7 +5430,9 @@ function NewChatLandingContent({
         setPickedHarness(
           writes.agentId === projectLaunch?.agentId && projectLaunch.pickedHarness !== undefined
             ? projectLaunch.pickedHarness
-            : readLastHarness(writes.agentId),
+            : projectDraftMismatch
+              ? null
+              : readLastHarness(writes.agentId),
         );
         // Config-sourced seed into an empty slot (as opposed to the last-agent
         // fallback): the create omits the field until any other write flips this.
@@ -5455,6 +5462,7 @@ function NewChatLandingContent({
     pickedAgentId,
     prefillConfig,
     projectLaunch,
+    projectDraftMismatch,
     defaultSandboxProvider,
     sandboxProviderRows,
   ]);
@@ -6332,7 +6340,7 @@ function NewChatLandingContent({
     }
   }
 
-  async function handleCreate() {
+  async function handleCreate(effortOverride?: string) {
     if (siblingSource && draftState.nestedProvisional !== nestedProvisional) return;
     // Captured before any await: a newer prompt link can replace the kept record
     // while an earlier submit is still waiting on a pre-create check.
@@ -6492,10 +6500,13 @@ function NewChatLandingContent({
         (sandboxDefaultModelsEnabled ||
           agentSupportsPermissionMode ||
           selectedNativeHarness === "pi-native" ||
-          nativeAgent?.harness === "codex-native" ||
+          (nativeAgent?.harness === "codex-native" &&
+            pickerEffortOptions.some(
+              (option) => option.value === (effortOverride ?? pickedEffort),
+            )) ||
           nativeAgent?.harness === "devin-native") &&
-        pickedEffort
-          ? pickedEffort
+        (effortOverride ?? pickedEffort)
+          ? (effortOverride ?? pickedEffort)
           : null;
       // Resolved default (shown when nothing is pinned): the catalog's default
       // row's provider-facing model id, else its row id.
@@ -8463,6 +8474,15 @@ function NewChatLandingContent({
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}
                     />
+                    {!smartRoutingHarnessSelected &&
+                      !(smartRoutingEligible && costControlMode === "on") &&
+                      (supportsPermissionMode || selectedNativeHarness === "codex-native") && (
+                        <EffortSubmitButtons
+                          levels={pickerEffortOptions.map((option) => option.value)}
+                          disabled={!canSubmit}
+                          onSubmit={(effort) => void handleCreate(effort)}
+                        />
+                      )}
                     {/* Plain ↵ adds a line in the panel, so its send chord stays in view. */}
                     {floating && (
                       <span className="px-1" data-testid="new-chat-landing-send-shortcut">
