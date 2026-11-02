@@ -101,7 +101,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   variants keep their own labels and checked rows, including in side chats.
 - `custom-agent-selection`: choosing a custom agent shows its name beside the
   model in the new-session pill; the choice survives reload and binds the new session.
-- `workflow-prompts`: implement and compare appear only for workflow-controller
+- `workflow-prompts`: implement, compare, and review appear only for workflow-controller
   in both composers. Each inserts the workflow prompt before the draft without sending.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
@@ -667,7 +667,7 @@ and opens the composer with its prompt`).
   changes save immediately and a channel-claim conflict preserves every field.
 - Open Agents → Other… and select a custom agent. Its name appears beside the
   model; reopen the picker to confirm the selected row. For Workflow-controller,
-  click implement or compare to insert a workflow prompt, add your task, then send.
+  click implement, compare, or review to insert a workflow prompt, add your task, then send.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
   URL appears, while provisioning is still in progress. Reopen that URL after
