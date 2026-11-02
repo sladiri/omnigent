@@ -3038,7 +3038,10 @@ async def _auto_create_pi_terminal(
 
         spec_for_tools = _unwrap_resolved_spec(agent_spec)
         relay_tools = filter_workflow_tool_schemas(
-            build_native_relay_tool_schemas(spec_for_tools),
+            build_native_relay_tool_schemas(
+                spec_for_tools,
+                workdir=_resolved_workdir_for_spec(agent_spec, launch_config.workspace),
+            ),
             enabled=await server_workflows_enabled(server_client),
         )
         pi_tools = await filter_native_relay_browser_tools(

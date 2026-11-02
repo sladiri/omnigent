@@ -642,14 +642,17 @@ def _strip_tool_schemas(
     return kept
 
 
-def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]:
+def build_native_relay_tool_schemas(
+    spec: AgentSpec | None, *, workdir: Path | None = None
+) -> list[_JsonObject]:
     """Build the flat Omnigent tool surface for native harness bridges.
 
     Returns the same tool set the claude-native / codex-native relay advertises
     and that pi-native registers via ``pi.registerTool``: the spec-gated builtin
     surface (``_NATIVE_RELAY_BUILTIN_TOOLS`` — comment, session read/write,
-    agent-discovery, policy, file, and terminal families). It never includes
-    ``sys_os_*``: native harnesses use their own shell and file tools.
+    agent-discovery, policy, file, and terminal families) plus spec-local tools.
+    It never includes ``sys_os_*``: native harnesses use their own shell and
+    file tools.
 
     Each entry is a flat ``{"name", "description", "parameters"}`` dict (the
     ``"function"`` sub-dict of an OpenAI tool schema), which is exactly what
@@ -659,6 +662,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         always-on read/discovery surface, never opt-in tools such as the spawn
         writes or the session file tools, whose gates can't be evaluated
         without the spec. This mirrors the relay.
+    :param workdir: Resolved agent bundle directory for local tool schemas.
     :returns: Flat tool schemas for native bridges.
     """
     from omnigent.tools.builtins.agents import (
@@ -696,17 +700,22 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
     if spec is not None:
         from omnigent.tools.manager import ToolManager
 
-        for schema in ToolManager(spec, os_env_schema_only=True).get_tool_schemas():
-            function = _string_object_dict(schema.get("function"))
-            if function is None:
-                continue
-            name = function.get("name")
-            if (
-                isinstance(name, str)
-                and name in _NATIVE_RELAY_BUILTIN_TOOLS
-                and (name not in _MEMORY_TOOLS or _memory_tool_on(spec, name))
-            ):
-                _append(function)
+        names = _NATIVE_RELAY_BUILTIN_TOOLS | {tool.name for tool in spec.local_tools}
+        manager = ToolManager(spec, workdir=workdir, os_env_schema_only=True)
+        try:
+            for schema in manager.get_tool_schemas():
+                function = _string_object_dict(schema.get("function"))
+                if function is None:
+                    continue
+                name = function.get("name")
+                if (
+                    isinstance(name, str)
+                    and name in names
+                    and (name not in _MEMORY_TOOLS or _memory_tool_on(spec, name))
+                ):
+                    _append(function)
+        finally:
+            manager.shutdown()
     else:
         from omnigent.tools.builtins.policy import SysAddPolicyTool, SysPolicyRegistryTool
 

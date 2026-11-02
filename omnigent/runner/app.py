@@ -6067,7 +6067,10 @@ def create_runner_app(
         relay_spec = _unwrap_spec_entry(spec_entry)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
-            build_native_relay_tool_schemas(relay_spec),
+            build_native_relay_tool_schemas(
+                relay_spec,
+                workdir=_resolved_workdir_for_spec(spec_entry, runner_workspace),
+            ),
             enabled=workflows_enabled,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
