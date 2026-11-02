@@ -5239,6 +5239,21 @@ function ComposerImpl(
           ),
         }}
         slots={{
+          beforeActions: (
+            <WorkflowPromptButtons
+              agentName={
+                subAgentName ?? agents?.find((agent) => agent.id === selectedAgentId)?.name
+              }
+              disabled={
+                disabled ||
+                isReadOnly ||
+                hasPendingElicitation ||
+                composerLockedByBtw ||
+                savingSubmitEffort
+              }
+              onInsert={insertPrompt}
+            />
+          ),
           inputPrefix:
             draft.quotes.length > 0 && replyDocument === null ? (
               <ReplyDraftBlocks
@@ -5497,19 +5512,7 @@ function ComposerImpl(
                 onTranscript={handleVoiceTranscript}
                 onInterim={handleVoiceInterim}
               />
-              <WorkflowPromptButtons
-                agentName={
-                  subAgentName ?? agents?.find((agent) => agent.id === selectedAgentId)?.name
-                }
-                disabled={
-                  disabled ||
-                  isReadOnly ||
-                  hasPendingElicitation ||
-                  composerLockedByBtw ||
-                  savingSubmitEffort
-                }
-                onInsert={insertPrompt}
-              />
+
               <Button
                 type="button"
                 variant="outline"

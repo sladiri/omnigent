@@ -7842,6 +7842,16 @@ function NewChatLandingContent({
               }}
               slots={{
                 inputBackdrop: highlight.backdrop,
+                beforeActions: (
+                  <WorkflowPromptButtons
+                    agentName={selectedAgent?.name}
+                    disabled={creating}
+                    onInsert={(prompt) => {
+                      setMessage((text) => `${prompt}\n\n${text}`);
+                      textareaRef.current?.focus();
+                    }}
+                  />
+                ),
                 beforeInput: (
                   <>
                     {/* Skill suggestions — floats above the composer box. */}
@@ -8478,14 +8488,7 @@ function NewChatLandingContent({
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}
                     />
-                    <WorkflowPromptButtons
-                      agentName={selectedAgent?.name}
-                      disabled={creating}
-                      onInsert={(prompt) => {
-                        setMessage((text) => `${prompt}\n\n${text}`);
-                        textareaRef.current?.focus();
-                      }}
-                    />
+
                     {!smartRoutingHarnessSelected &&
                       !(smartRoutingEligible && costControlMode === "on") &&
                       (supportsPermissionMode || selectedNativeHarness === "codex-native") && (

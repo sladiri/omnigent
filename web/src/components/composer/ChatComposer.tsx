@@ -65,8 +65,8 @@ export const COMPOSER_TRAY_INSET_CLASS = "mx-3";
 /**
  * Minimum free space (px) the action row keeps between its leading and
  * trailing groups. Once the row is narrower than both groups plus this gap,
- * the controls' text labels collapse to icons. Rows with workflow buttons
- * can wrap if the collapsed groups still cannot fit.
+ * the controls' text labels collapse to icons. Cards with workflow buttons
+ * let the action row wrap if the collapsed groups still cannot fit.
  */
 export const COMPOSER_LABELS_MIN_GAP_PX = 24;
 
@@ -150,6 +150,7 @@ interface ChatComposerBaseProps extends Omit<ComponentPropsWithoutRef<"div">, "c
     inputBackdrop?: ReactNode;
     inputHint?: ReactNode;
     attachments?: ReactNode;
+    beforeActions?: ReactNode;
   };
   actions: {
     leading: ReactNode;
@@ -252,7 +253,11 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
       data-mobile-composer={isMobile ? (expanded ? "expanded" : "collapsed") : undefined}
       data-composer-hint-placeholder={needsHintPlaceholder || undefined}
       data-composer-appearance={panel ? "panel" : undefined}
-      className={cn("relative flex w-full flex-col", COMPOSER_SURFACE_CLASS[appearance], className)}
+      className={cn(
+        "group/composer-card relative flex w-full flex-col",
+        COMPOSER_SURFACE_CLASS[appearance],
+        className,
+      )}
       {...props}
       onFocusCapture={(event) => {
         // Header controls bubble through React portals outside this card.
@@ -335,6 +340,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
           {slots.attachments}
         </div>
       )}
+      {slots?.beforeActions}
       <ComposerActionRow
         ref={actionRowRef}
         data-composer-actions
@@ -733,7 +739,7 @@ export const ComposerActionRow = forwardRef<HTMLDivElement, ComponentPropsWithou
       <div
         ref={ref}
         className={cn(
-          "group/composer-actions @container/composer-actions relative flex min-w-0 flex-nowrap mobile-app:flex-wrap data-[labels=collapsed]:has-[[data-workflow-prompt]]:flex-wrap items-center justify-between gap-2 pt-1 pb-2",
+          "group/composer-actions relative flex min-w-0 flex-nowrap mobile-app:flex-wrap data-[labels=collapsed]:group-has-[[data-workflow-prompt]]/composer-card:flex-wrap items-center justify-between gap-2 pt-1 pb-2",
           COMPOSER_CONTENT_INSET_CLASS,
           className,
         )}
@@ -755,7 +761,7 @@ export const ComposerActionGroup = forwardRef<
         "flex min-w-0 items-center gap-1 mobile-app:max-w-full",
         side === "left"
           ? "flex-none overflow-visible mobile-app:flex-wrap mobile-app:shrink"
-          : "ml-auto max-w-full shrink group-data-[labels=collapsed]/composer-actions:has-[[data-workflow-prompt]]:flex-wrap group-data-[labels=collapsed]/composer-actions:has-[[data-workflow-prompt]]:justify-end",
+          : "ml-auto max-w-full shrink group-data-[labels=collapsed]/composer-actions:group-has-[[data-workflow-prompt]]/composer-card:flex-wrap group-data-[labels=collapsed]/composer-actions:group-has-[[data-workflow-prompt]]/composer-card:justify-end",
         className,
       )}
       {...props}
