@@ -104,6 +104,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `workflow-prompts`: implement, compare, and review appear only for workflow-controller
   in a separate row in both composers, with visible names and the selected controller
   identified. Each inserts the workflow prompt before the draft without sending.
+- `workflow-start`: existing controller sessions show a saved draft with a Start workflow
+  action. Review its details before approval; editing the message disables Start.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
   change (the pill keeps the applied level).
@@ -1339,6 +1341,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   the move, Escape closing the popover and its controls staying in the Open
   session menu, and `web/src/spaces/host/spaceSession.test.ts` and
   `SpaceFrame.test.tsx` the Reply paths.
+
+- **`workflow-start`, existing session (desktop and mobile):**
+  `tests/browser_ui/chat/test_workflow_start.py` checks draft details, edit protection,
+  reload, and token submission in the built SPA with a mocked backend. The isolated
+  server check `tests/e2e/test_workflow_controller_e2e.py::test_prepared_draft_endpoint_and_approval_survive_restart`
+  verifies durable drafts, stale approvals, and policy gates. New-session composers
+  have no saved draft; send the task first, then approve in the created session.
 
 ## Gotchas
 

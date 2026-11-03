@@ -1,3 +1,4 @@
+vi.mock("@/components/composer/WorkflowStartButton", () => ({ WorkflowStartButton: () => null }));
 import type { Comment } from "@/hooks/useComments";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
