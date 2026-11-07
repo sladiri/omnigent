@@ -34,6 +34,7 @@ import {
   nativeModelTooltip,
 } from "@/lib/composerModelLabel";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { CodexModelChoice } from "@/components/composer/CodexModelChoice";
 import {
   effortAfterModelChange,
   selectedModelForPicker,
@@ -205,6 +206,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       : compactModelTriggerLabel(
           modelSummary ?? nativeAgent?.displayName ?? harnessLabel ?? "Session",
         );
+  const showEffortControl = showEffort || modelPickerKind === "codex";
   const availableEfforts =
     modelPickerKind === "codex"
       ? codexEffortLevelsForModel(codexModelOptions, pickerSelectedModel)
@@ -346,6 +348,14 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   ): ComposerConfigSection => ({
     testId: "composer-agent-efforts",
     header: modelPickerKind === "pi" ? "Thinking level" : "Effort",
+    leading:
+      levels.length === 0 ? (
+        <p className="px-2 py-1 text-xs text-muted-foreground">
+          {pickerSelectedModel
+            ? "Effort options unavailable for this model"
+            : "Select a model to choose effort"}
+        </p>
+      ) : undefined,
     choices: levels.map((effort) => ({
       key: effort,
       label: formatStatusEffortLabel(effort) ?? effort,
@@ -356,10 +366,9 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       data: { "data-effort-level": effort },
     })),
   });
-  const effortSection =
-    showEffort && availableEfforts.length > 0
-      ? buildEffortSection(availableEfforts, selectedEffort, routingOn, selectEffort)
-      : undefined;
+  const effortSection = showEffortControl
+    ? buildEffortSection(availableEfforts, selectedEffort, routingOn, selectEffort)
+    : undefined;
   const fusionSections: readonly ComposerConfigSection[] | undefined =
     composerFusion !== undefined && fusionSelected && !routingOn
       ? buildFusionSections({
@@ -618,7 +627,21 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
         />
       )}
       {renderIcon?.(<ComposerAgentIcon agent={iconAgent} />)}
-      {picker}
+      {appearance === "composer" && sessionId === undefined ? (
+        <div className="flex min-w-0 items-center gap-2">
+          {picker}
+          {showModels && modelPickerKind === "codex" && (
+            <CodexModelChoice
+              options={codexModelOptions}
+              currentModel={routingOn ? null : effectiveModel}
+              disabled={disabled || busy || pendingModelChange !== null || !!inferenceError}
+              onSelect={selectModel}
+            />
+          )}
+        </div>
+      ) : (
+        picker
+      )}
     </>
   );
 });
