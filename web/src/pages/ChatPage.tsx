@@ -33,7 +33,7 @@ import {
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
+import { BotIcon, FileTextIcon, Loader2Icon, TextQuoteIcon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   composerSendShortcutKeys,
@@ -43,6 +43,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useLocation, useNavigate, useParams, useRebasePath } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
+import { EffortSubmitButtons } from "@/components/EffortSubmitButtons";
 import {
   ChatComposer,
   type ComposerKeyIntent,
@@ -67,6 +68,8 @@ import {
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { WorkflowStartButton } from "@/components/composer/WorkflowStartButton";
+import { WorkflowPromptButtons } from "@/components/composer/WorkflowPromptButtons";
 import { BackgroundTaskIndicator } from "@/components/composer/BackgroundTaskIndicator";
 import { SubagentTaskIndicator } from "@/components/composer/SubagentTaskIndicator";
 import { subAgentComposerLabel } from "@/shell/subagentLabel";
@@ -4423,12 +4426,18 @@ function ComposerImpl(
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
+  const effortSubmitPending = useRef(false);
+  const [savingSubmitEffort, setSavingSubmitEffort] = useState(false);
+  const submitRoutingMode = useChatStore((s) => s.costControlModeOverride);
+  const subAgentName = useChatStore((s) => s.subAgentName);
+  const workflowAgentName =
+    subAgentName ?? agents?.find((agent) => agent.id === selectedAgentId)?.name;
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
   }: { resetNativeInputSession?: boolean } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
-    if (composerLockedByBtw) return;
+    if (composerLockedByBtw || effortSubmitPending.current || isReadOnly) return;
     const trimmed = fullText.trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
@@ -4692,6 +4701,33 @@ function ComposerImpl(
     }
   };
 
+  const submitWithEffort = async (effort: string) => {
+    if (
+      effortSubmitPending.current ||
+      !hasDraft ||
+      disabled ||
+      isReadOnly ||
+      sendDisabledReason !== null ||
+      composerLockedByBtw ||
+      hasPendingElicitation
+    )
+      return;
+    effortSubmitPending.current = true;
+    setSavingSubmitEffort(true);
+    setCommandError(null);
+    try {
+      await useChatStore.getState().setEffort(effort);
+      effortSubmitPending.current = false;
+      if (useChatStore.getState().conversationId === conversationId)
+        submit({ resetNativeInputSession: true });
+    } catch (err) {
+      setCommandError(err instanceof Error ? err.message : "Failed to set effort");
+    } finally {
+      effortSubmitPending.current = false;
+      setSavingSubmitEffort(false);
+    }
+  };
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (showInterruptButton) {
@@ -4871,6 +4907,16 @@ function ComposerImpl(
     );
     recallingRef.current = false;
     resetCursor();
+  };
+
+  // One-document mode edits only the tail, so quote inputs are targeted only in the textarea.
+  const promptTargetId = replyDocument === null ? (draft.quotes[0]?.id ?? null) : null;
+  const insertPrompt = (prompt: string) => {
+    editText(promptTargetId, (text) => `${prompt}\n\n${text}`);
+    dirtyRef.current = true;
+    resetCursor();
+    if (commandError !== null) setCommandError(null);
+    textareaRef.current?.focus();
   };
 
   const handleTextFocus = (id: string | null, element: ComposerTextTarget) => {
@@ -5147,6 +5193,7 @@ function ComposerImpl(
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
+          readOnly: savingSubmitEffort,
           onChange: (e) => handleTextChange(null, e),
           onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
           onFocus: (e) => {
@@ -5191,6 +5238,48 @@ function ComposerImpl(
           ),
         }}
         slots={{
+          beforeActions: (
+            <>
+              <WorkflowPromptButtons
+                agentName={workflowAgentName}
+                disabled={
+                  disabled ||
+                  isReadOnly ||
+                  hasPendingElicitation ||
+                  composerLockedByBtw ||
+                  savingSubmitEffort
+                }
+                draft={
+                  promptTargetId === null
+                    ? draft.text
+                    : (draft.quotes.find((quote) => quote.id === promptTargetId)?.before ?? "")
+                }
+                onChange={(text) => {
+                  editText(promptTargetId, text);
+                  dirtyRef.current = true;
+                  resetCursor();
+                  if (commandError !== null) setCommandError(null);
+                  textareaRef.current?.focus();
+                }}
+              />
+              {composerSessionId && workflowAgentName === "workflow-controller" && (
+                <WorkflowStartButton
+                  sessionId={composerSessionId}
+                  disabled={
+                    disabled ||
+                    isReadOnly ||
+                    isWorking ||
+                    hasDraft ||
+                    hasPendingElicitation ||
+                    composerLockedByBtw ||
+                    savingSubmitEffort ||
+                    unreachable
+                  }
+                  onStart={onSend}
+                />
+              )}
+            </>
+          ),
           inputPrefix:
             draft.quotes.length > 0 && replyDocument === null ? (
               <ReplyDraftBlocks
@@ -5449,6 +5538,45 @@ function ComposerImpl(
                 onTranscript={handleVoiceTranscript}
                 onInterim={handleVoiceInterim}
               />
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9 px-2 text-xs md:h-8"
+                title="focus"
+                disabled={
+                  disabled ||
+                  isReadOnly ||
+                  hasPendingElicitation ||
+                  composerLockedByBtw ||
+                  savingSubmitEffort
+                }
+                onClick={() =>
+                  insertPrompt(
+                    'We\'re in a "tight feedback loop" mode. Your task is to implement the smallest solution possible. No extras - no tests, no verification loops, no documentation. This will be done in other sessions.',
+                  )
+                }
+              >
+                <TextQuoteIcon className="size-4" aria-hidden="true" />
+                focus
+              </Button>
+              {showEffort &&
+                !showInterruptButton &&
+                !(costRoutingEligible && submitRoutingMode === "on") && (
+                  <EffortSubmitButtons
+                    levels={effortLevels}
+                    disabled={
+                      !hasDraft ||
+                      disabled ||
+                      isReadOnly ||
+                      unreachable ||
+                      hasPendingElicitation ||
+                      savingSubmitEffort
+                    }
+                    onSubmit={(effort) => void submitWithEffort(effort)}
+                  />
+                )}
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -5462,7 +5590,8 @@ function ComposerImpl(
                             isReadOnly ||
                             sendBlockedOffline ||
                             sendDisabledReason !== null ||
-                            hasPendingElicitation
+                            hasPendingElicitation ||
+                            savingSubmitEffort
                       }
                       title={
                         showInterruptButton

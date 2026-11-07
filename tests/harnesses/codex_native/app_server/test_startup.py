@@ -443,6 +443,7 @@ async def test_start_recovers_a_preinitialization_failure_on_the_same_transport(
     )
     server.codex_path = str(codex)
     server.listen_url = listen_url
+    server.developer_instructions = "WORKFLOW_GUIDANCE"
 
     await asyncio.wait_for(server.start(), timeout=15)
     try:
@@ -464,6 +465,11 @@ async def test_start_recovers_a_preinitialization_failure_on_the_same_transport(
             assert records[0].attributes["app_server_state"] == "exited"
             assert records[0].attributes["app_server_returncode"] == 1
         assert server.listen_url == listen_url
+        for attempt in (1, 2):
+            argv = json.loads((state_dir / f"argv-{attempt}").read_text())
+            instructions = [arg for arg in argv if arg.startswith("developer_instructions=")]
+            assert len(instructions) == 1
+            assert "WORKFLOW_GUIDANCE" in json.loads(instructions[0].split("=", 1)[1])
         first_pid = int((state_dir / "attempt-1").read_text())
         # The first child must be reaped, not merely terminated.
         assert not psutil.pid_exists(first_pid)

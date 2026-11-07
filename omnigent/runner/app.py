@@ -6067,7 +6067,10 @@ def create_runner_app(
         relay_spec = _unwrap_spec_entry(spec_entry)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
-            build_native_relay_tool_schemas(relay_spec),
+            build_native_relay_tool_schemas(
+                relay_spec,
+                workdir=_resolved_workdir_for_spec(spec_entry, runner_workspace),
+            ),
             enabled=workflows_enabled,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
@@ -6968,6 +6971,9 @@ def create_runner_app(
             _ds_agent_id,
             None if dispatch else cast(str | None, body.get("agent_revision")),
         )
+        # A restarted runner can receive a turn before session init is repeated.
+        _session_inboxes.setdefault(conv_id, asyncio.Queue())
+        _session_async_tasks.setdefault(conv_id, {})
         startup_envelope = _fresh_session_init_envelope(conv_id)
         startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
         if not harness_name or (dispatch is None and spec_resolver is not None):
