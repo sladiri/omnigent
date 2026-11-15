@@ -108,6 +108,7 @@ import {
   WandSparklesIcon,
   TriangleAlertIcon,
   XIcon,
+  TextQuoteIcon,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
@@ -8510,6 +8511,24 @@ function NewChatLandingContent({
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}
                     />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-9 px-2 text-xs md:h-8"
+                      title="focus"
+                      disabled={creating}
+                      onClick={() => {
+                        setMessage(
+                          `We're in a "tight feedback loop" mode. Your task is to implement the smallest solution possible. No extras - no tests, no verification loops, no documentation. This will be done in other sessions.\n\n${message}`,
+                        );
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <TextQuoteIcon className="size-4" aria-hidden="true" />
+                      focus
+                    </Button>
+
                     {!smartRoutingHarnessSelected &&
                       !(smartRoutingEligible && costControlMode === "on") &&
                       (supportsPermissionMode || selectedNativeHarness === "codex-native") && (
