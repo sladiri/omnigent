@@ -1,4 +1,4 @@
-import { CodexModelChoice } from "@/components/composer/CodexModelChoice";
+import { QuickModelChoice } from "@/components/composer/QuickModelChoice";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -8481,8 +8481,10 @@ function NewChatLandingContent({
                         />
                       </div>
                     </MobileHeaderControlPortal>
-                    {selectedNativeHarness === "codex-native" && (
-                      <CodexModelChoice
+                    {(selectedNativeHarness === "codex-native" ||
+                      selectedNativeHarness === "claude-native") && (
+                      <QuickModelChoice
+                        kind={selectedNativeHarness === "claude-native" ? "claude" : "codex"}
                         options={pickerModelOptions}
                         currentModel={
                           routingOn
