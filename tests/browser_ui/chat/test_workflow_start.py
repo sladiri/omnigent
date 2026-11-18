@@ -47,9 +47,13 @@ def test_start_workflow_submits_current_draft_without_json(page, chat_session_co
     start.scroll_into_view_if_needed()
     box = start.bounding_box()
     assert box["x"] >= 0 and box["x"] + box["width"] <= width
-    page.screenshot(path=f"/tmp/workflow-start-{width}.png")
-    start.click()
-    page.wait_for_timeout(300)
+    with page.expect_response(
+        lambda response: (
+            response.url.endswith(f"/v1/sessions/{chat.session_id}/events")
+            and response.request.method == "POST"
+        )
+    ):
+        start.click()
     assert len(chat.event_posts) == 1
     assert "/workflow start-draft validated-second" in json.dumps(chat.event_posts[0]["body"])
     assert "/workflow start {" not in json.dumps(chat.event_posts[0]["body"])
@@ -75,9 +79,13 @@ def test_answer_workflow_submits_explicit_decision(page, chat_session_contract, 
     submit.scroll_into_view_if_needed()
     box = submit.bounding_box()
     assert box["x"] >= 0 and box["x"] + box["width"] <= width
-    page.screenshot(path=f"/tmp/workflow-answer-{width}.png")
-    submit.click()
-    page.wait_for_timeout(300)
+    with page.expect_response(
+        lambda response: (
+            response.url.endswith(f"/v1/sessions/{chat.session_id}/events")
+            and response.request.method == "POST"
+        )
+    ):
+        submit.click()
     assert len(chat.event_posts) == 1
     assert (
         "/workflow answer-question question-1 Use Registry. Document grants; do not apply them."
