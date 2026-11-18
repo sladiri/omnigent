@@ -34,7 +34,7 @@ import {
   nativeModelTooltip,
 } from "@/lib/composerModelLabel";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
-import { CodexModelChoice } from "@/components/composer/CodexModelChoice";
+import { QuickModelChoice } from "@/components/composer/QuickModelChoice";
 import {
   effortAfterModelChange,
   selectedModelForPicker,
@@ -630,8 +630,9 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       {appearance === "composer" && sessionId === undefined ? (
         <div className="flex min-w-0 items-center gap-2">
           {picker}
-          {showModels && modelPickerKind === "codex" && (
-            <CodexModelChoice
+          {showModels && (modelPickerKind === "codex" || modelPickerKind === "claude") && (
+            <QuickModelChoice
+              kind={modelPickerKind}
               options={codexModelOptions}
               currentModel={routingOn ? null : effectiveModel}
               disabled={disabled || busy || pendingModelChange !== null || !!inferenceError}
