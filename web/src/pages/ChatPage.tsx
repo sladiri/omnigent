@@ -5241,6 +5241,7 @@ function ComposerImpl(
           beforeActions: (
             <>
               <WorkflowPromptButtons
+                harness={sessionHarness}
                 agentName={workflowAgentName}
                 disabled={
                   disabled ||
