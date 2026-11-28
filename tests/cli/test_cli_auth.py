@@ -884,6 +884,36 @@ def test_refresh_stored_token_renews_and_rotates(token_dir, monkeypatch) -> None
     assert load_token("http://localhost:6767") == "fresh"
 
 
+def test_remote_headers_renew_an_expired_login(token_dir, monkeypatch) -> None:
+    """A CLI request made after the session JWT expired renews it from the
+    refresh grant instead of going out without credentials (a 401)."""
+    import httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.cli_auth import load_fresh_token, store_token
+
+    monkeypatch.delenv("OMNIGENT_REMOTE_AUTH_TOKEN", raising=False)
+    store_token(
+        "http://localhost:6767",
+        token="stale",
+        user_id="a@x",
+        expires_at=time.time() - 10,
+        refresh_token="refresh-1",
+    )
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, *, data=None, timeout=None: httpx.Response(
+            200,
+            json={"access_token": "fresh", "refresh_token": "refresh-2", "expires_in": 3600},
+        ),
+    )
+
+    headers = _remote_headers(server_url="http://localhost:6767", host_id=None)
+    assert headers["Authorization"] == "Bearer fresh"
+    assert load_fresh_token("http://localhost:6767") == "fresh"
+
+
 def test_refresh_stored_token_no_material_is_none(token_dir) -> None:
     """Nothing to refresh (no entry, or no refresh token) → None, no I/O."""
     from omnigent.cli_auth import refresh_stored_token, store_token
