@@ -430,6 +430,15 @@ def _token_file_lock() -> Iterator[None]:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
+def load_fresh_token(server_url: str) -> str | None:
+    """Load the stored session token, renewing it from the refresh grant when it expired.
+
+    :param server_url: The server URL, e.g. ``"http://localhost:6767"``.
+    :returns: A valid session JWT, or ``None``.
+    """
+    return load_token(server_url) or refresh_stored_token(server_url)
+
+
 def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | None:
     """Renew the stored access token from its login-issued refresh grant.
 
