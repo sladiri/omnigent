@@ -739,10 +739,10 @@ def _remote_headers(
         # launcher-refreshed proxy bearer (see omnigent.util.proxy_bearer).
         headers["Authorization"] = f"Bearer {proxy_bearer}"
     elif server_url:
-        from omnigent.cli_auth import load_token
+        from omnigent.cli_auth import load_fresh_token
 
-        # 2. Stored OIDC session token from `omnigent login`.
-        oidc_token = load_token(server_url)
+        # 2. Stored OIDC session token from `omnigent login`, renewed if expired.
+        oidc_token = load_fresh_token(server_url)
         if oidc_token:
             headers["Authorization"] = f"Bearer {oidc_token}"
         else:
@@ -959,9 +959,9 @@ class _DatabricksTokenAuth(httpx.Auth):
             # the reused Databricks SDK auth.
             oidc_token = None
             if self._server_url:
-                from omnigent.cli_auth import load_token
+                from omnigent.cli_auth import load_fresh_token
 
-                oidc_token = load_token(self._server_url)
+                oidc_token = load_fresh_token(self._server_url)
             if oidc_token:
                 request.headers["Authorization"] = f"Bearer {oidc_token}"
             else:
@@ -1044,9 +1044,9 @@ def _server_auth(server_url: str | None = None) -> httpx.Auth | None:
     # Check stored `omnigent login` records: a session JWT or a
     # Databricks Apps pointer record.
     if server_url:
-        from omnigent.cli_auth import load_databricks_workspace_host, load_token
+        from omnigent.cli_auth import load_databricks_workspace_host, load_fresh_token
 
-        if load_token(server_url) or load_databricks_workspace_host(server_url):
+        if load_fresh_token(server_url) or load_databricks_workspace_host(server_url):
             return _DatabricksTokenAuth(server_url=server_url)
     creds = _read_databrickscfg(None)
     if creds is not None and creds.token:
@@ -1774,7 +1774,7 @@ def _await_accounts_first_run_setup(
     from omnigent import cli_auth
 
     # Already authenticated to this server — nothing to wait for.
-    if cli_auth.load_token(base_url) is not None:
+    if cli_auth.load_fresh_token(base_url) is not None:
         return
     try:
         info = _server_get(f"{base_url}/v1/info", timeout=5.0).json()
