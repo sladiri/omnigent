@@ -51,6 +51,7 @@ class Limits:
     handoff_chars: int = 3000
     brief_chars: int = 12000
     attempt_timeout_s: int = 3600
+    min_rotation_growth: float = 0.05
     max_brief_retries: int = 3
 
 
