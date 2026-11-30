@@ -1,0 +1,176 @@
+"""Run definition for the orchestrate controller: goal, task graph and safety limits."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Set
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+PLAN_TASK_KEY = "plan"
+
+
+class PlanError(ValueError):
+    """A run definition or a proposed task graph is invalid."""
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    """One unit of work: a fresh worker session per attempt.
+
+    :param key: Stable task key within the run, e.g. ``"parser"``.
+    :param title: Short title for the tracker.
+    :param brief: What the worker must achieve and how it is accepted.
+    :param depends_on: Keys of tasks that must close first.
+    :param check: Optional shell command run in the task worktree; exit 0 accepts the work.
+    """
+
+    key: str
+    title: str
+    brief: str
+    depends_on: tuple[str, ...] = ()
+    check: str | None = None
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Safety ceilings; every count survives a controller restart."""
+
+    max_concurrency: int = 2
+    max_launches: int = 12
+    max_retries: int = 1
+    max_rotations: int = 2
+    max_nudges: int = 1
+    max_tasks: int = 12
+    context_threshold: float = 0.5
+    handoff_chars: int = 3000
+    brief_chars: int = 12000
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    """An approved goal with its scope and limits.
+
+    :param run_id: Run identifier, e.g. ``"demo-1"``; scopes tracker labels, branches and sessions.
+    :param goal: The approved objective.
+    :param repo: Git repository the tasks work in (its main checkout).
+    :param base: Branch the task worktrees start from.
+    :param server: Omnigent server URL.
+    :param host_id: Host that runs the workers.
+    :param agent: Worker agent name, e.g. ``"claude-native-ui"``.
+    :param tasks: Static graph; empty means a planner task decomposes the goal.
+    """
+
+    run_id: str
+    goal: str
+    repo: Path
+    base: str
+    server: str
+    host_id: str
+    agent: str = "claude-native-ui"
+    tasks: tuple[TaskSpec, ...] = ()
+    limits: Limits = field(default_factory=Limits)
+
+
+def parse_tasks(
+    raw: list[dict], *, existing: Set[str] = frozenset(), limits: Limits
+) -> tuple[TaskSpec, ...]:
+    """Validate a proposed task list against keys already in the run.
+
+    :param raw: Task dicts with ``key``, ``title``, ``brief`` and optional ``depends_on`` and
+    ``check``.
+    :param existing: Keys already in the run; new tasks may depend on them but not reuse them.
+    :param limits: The run's limits (``max_tasks`` bounds the whole graph).
+    :returns: The parsed tasks.
+    :raises PlanError: On a bad key, duplicate, unknown dependency, cycle or too many tasks.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise PlanError("a task list must be a non-empty list")
+    tasks = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise PlanError(f"task entry is not an object: {item!r}")
+        key = str(item.get("key", ""))
+        if not KEY_PATTERN.match(key) or key == PLAN_TASK_KEY:
+            raise PlanError(f"invalid task key {key!r}")
+        title, brief = str(item.get("title") or "").strip(), str(item.get("brief") or "").strip()
+        if not title or not brief:
+            raise PlanError(f"task {key} needs a title and a brief")
+        depends = tuple(str(d) for d in item.get("depends_on") or ())
+        check = item.get("check")
+        tasks.append(TaskSpec(key, title[:200], brief, depends, str(check) if check else None))
+    keys = [t.key for t in tasks]
+    if len(set(keys)) != len(keys) or set(keys) & set(existing):
+        raise PlanError("task keys must be unique within the run")
+    if len(keys) + len(existing) > limits.max_tasks:
+        raise PlanError(f"the graph would exceed max_tasks={limits.max_tasks}")
+    known = set(keys) | set(existing)
+    for task in tasks:
+        unknown = set(task.depends_on) - known
+        if unknown:
+            raise PlanError(f"task {task.key} depends on unknown {sorted(unknown)}")
+    _reject_cycles(tasks)
+    return tuple(tasks)
+
+
+def _reject_cycles(tasks: tuple[TaskSpec, ...] | list[TaskSpec]) -> None:
+    edges = {t.key: [d for d in t.depends_on if d in {x.key for x in tasks}] for t in tasks}
+    state: dict[str, int] = {}
+
+    def visit(key: str) -> None:
+        if state.get(key) == 1:
+            raise PlanError(f"dependency cycle through {key}")
+        if state.get(key) == 2:
+            return
+        state[key] = 1
+        for dep in edges[key]:
+            visit(dep)
+        state[key] = 2
+
+    for key in edges:
+        visit(key)
+
+
+def load_plan(path: Path) -> RunPlan:
+    """Load a run definition from YAML or JSON.
+
+    :param path: File path, e.g. ``Path("run.yaml")``.
+    :returns: The validated plan.
+    :raises PlanError: When required fields are missing or the graph is invalid.
+    """
+    data = (
+        yaml.safe_load(path.read_text())
+        if path.suffix in (".yaml", ".yml")
+        else json.loads(path.read_text())
+    )
+    if not isinstance(data, dict):
+        raise PlanError("run definition must be a mapping")
+    for name in ("run_id", "goal", "repo", "base", "server", "host_id"):
+        if not data.get(name):
+            raise PlanError(f"missing {name}")
+    run_id = str(data["run_id"])
+    if not KEY_PATTERN.match(run_id):
+        raise PlanError(f"invalid run_id {run_id!r}")
+    known = {f.name for f in Limits.__dataclass_fields__.values()}
+    raw_limits = data.get("limits") or {}
+    if set(raw_limits) - known:
+        raise PlanError(f"unknown limits {sorted(set(raw_limits) - known)}")
+    limits = Limits(**raw_limits)
+    if not 0 < limits.context_threshold <= 1:
+        raise PlanError("context_threshold must be in (0, 1]")
+    tasks = parse_tasks(data["tasks"], limits=limits) if data.get("tasks") else ()
+    return RunPlan(
+        run_id,
+        str(data["goal"]),
+        Path(data["repo"]).expanduser().resolve(),
+        str(data["base"]),
+        str(data["server"]).rstrip("/"),
+        str(data["host_id"]),
+        str(data.get("agent") or "claude-native-ui"),
+        tasks,
+        limits,
+    )
