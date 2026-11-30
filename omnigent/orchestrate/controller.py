@@ -28,6 +28,8 @@ from omnigent.orchestrate.workspace import (
     handoff_file,
     is_ancestor,
     prepare_worktree,
+    pull_remote_branch,
+    push_remote_branch,
     run_check,
     task_branch,
     uncommitted_changes,
@@ -50,7 +52,7 @@ PASS_ERRORS = (
 )
 
 PROTOCOL = """When you finish, write {handoff} (in the worktree) and commit everything
-(git add -A && git commit); the work must be committed, not only on disk:
+({save}); the work must be committed, not only on disk:
 {{"status": "done" | "blocked" | "split" | "partial", "summary": "...", "changed_files": [...],
 "tests": "...", "next": "..."}}
 Use "blocked" with the reason in "summary" if you cannot proceed. If the task is too large for one
@@ -60,8 +62,8 @@ worktree. Do not push, merge, or edit the task tracker."""
 
 CHECKPOINT = """Context limit for this worker is reached. Stop at the next safe point.
 Do not start new work. Commit your work in progress, then write {handoff} with status "partial",
-a summary of what is done and the concrete next steps, commit it, and end your turn. A fresh
-worker continues from your commit and summary."""
+a summary of what is done and the concrete next steps, commit it ({save}), and end your turn.
+A fresh worker continues from your commit and summary."""
 
 
 class RunBusyError(RuntimeError):
@@ -268,6 +270,13 @@ class Controller:
                 views[keys[0]] = TaskView(full, spec_from_issue(keys[0], full))
         return views
 
+    def _save(self, key: str) -> str:
+        """How a worker makes work durable: a commit, plus a push when it runs in a sandbox VM."""
+        if self.plan.remote:
+            branch = task_branch(self.plan.run_id, key)
+            return f"git add -A && git commit && git push origin HEAD:{branch}"
+        return "git add -A && git commit"
+
     def _path(self, key: str) -> Path:
         return worktree_path(self.plan.repo, self.plan.run_id, key)
 
@@ -323,6 +332,10 @@ class Controller:
             path = prepare_worktree(
                 self.plan.repo, self.plan.base, self.plan.run_id, key, list(view.spec.depends_on)
             )
+            if self.plan.remote:  # the sandbox clones this branch: publish the prepared state
+                branch = task_branch(self.plan.run_id, key)
+                pull_remote_branch(path, self.plan.remote, branch)  # an earlier attempt's pushes
+                push_remote_branch(path, self.plan.remote, branch)
         except WorkspaceError as error:
             self._block(view, str(error))
             return False
@@ -343,7 +356,10 @@ class Controller:
             session_id = self.sessions.create(
                 agent_id=self._agent_id,
                 host_id=self.plan.host_id,
-                workspace=str(path),
+                workspace=f"{self.plan.remote}#{task_branch(self.plan.run_id, key)}"
+                if self.plan.remote
+                else str(path),
+                managed=bool(self.plan.remote),
                 title=title,
                 labels={
                     "orch.run": self.plan.run_id,
@@ -379,8 +395,9 @@ class Controller:
             self.sessions.set_labels(
                 session_id, {"orch.brief": "sent", "orch.dispatched_at": str(int(self.clock()))}
             )
-        else:
+        elif self.sessions.get(session_id).get("runner_online"):
             self.sessions.set_labels(session_id, {"orch.brief_failures": str(failures + 1)})
+        # else: a managed sandbox is still provisioning; retry later without counting a failure
 
     def _brief(self, view: TaskView, path: Path, previous: Attempt | None) -> str:
         limits, spec = self.plan.limits, view.spec
@@ -408,7 +425,7 @@ class Controller:
             )
         tail = (
             f"Your worktree: {path} (branch {task_branch(self.plan.run_id, spec.key)}).\n"
-            + PROTOCOL.format(handoff=handoff_file(spec.key))
+            + PROTOCOL.format(handoff=handoff_file(spec.key), save=self._save(spec.key))
         )
         fixed = "\n\n".join([*head, tail])
         sections = []
@@ -470,6 +487,12 @@ class Controller:
             attempt.session_id
         ):
             return
+        if (
+            self.plan.remote
+        ):  # the worker pushed from its VM: judge exactly what reached the remote
+            pull_remote_branch(
+                path, self.plan.remote, task_branch(self.plan.run_id, attempt.task_key)
+            )
         found = committed_handoff(path, attempt.task_key)
         start = attempt.labels.get("orch.start_commit", "")
         if found is None or (start and is_ancestor(path, found.commit, start)):
@@ -520,7 +543,9 @@ class Controller:
         # Send before recording: a crash in between repeats the send, which the stable ID dedupes.
         self.sessions.send(
             attempt.session_id,
-            CHECKPOINT.format(handoff=handoff_file(attempt.task_key)),
+            CHECKPOINT.format(
+                handoff=handoff_file(attempt.task_key), save=self._save(attempt.task_key)
+            ),
             message_id(self.plan.run_id, attempt.title, "checkpoint"),
         )
         self.sessions.set_labels(
@@ -539,7 +564,9 @@ class Controller:
         self.sessions.send(
             attempt.session_id,
             f"Not finished: {reason}\n\n"
-            + PROTOCOL.format(handoff=handoff_file(attempt.task_key)),
+            + PROTOCOL.format(
+                handoff=handoff_file(attempt.task_key), save=self._save(attempt.task_key)
+            ),
             message_id(self.plan.run_id, attempt.title, "nudge", nudges + 1),
         )
         self.sessions.set_labels(

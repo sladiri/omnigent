@@ -66,3 +66,18 @@ def test_load_plan_reads_yaml_and_rejects_unknown_limits(tmp_path):
     run.write_text(run.read_text().replace("max_concurrency: 3", "max_speed: 3"))
     with pytest.raises(PlanError, match="unknown limits"):
         load_plan(run)
+
+
+def test_a_managed_run_needs_a_credential_free_repository_url(tmp_path):
+    base = "run_id: m1\ngoal: g\nrepo: .\nbase: main\nserver: http://s\n"
+    run = tmp_path / "run.yaml"
+    run.write_text(base + "remote: https://github.com/org/sandbox\n")
+    plan = load_plan(run)
+    assert plan.remote == "https://github.com/org/sandbox" and plan.host_id == ""
+    for bad in ("https://user:token@github.com/org/sandbox", "/srv/repo.git"):
+        run.write_text(base + f"remote: {bad}\n")
+        with pytest.raises(PlanError, match="remote must be"):
+            load_plan(run)
+    run.write_text(base)
+    with pytest.raises(PlanError, match="missing host_id"):
+        load_plan(run)

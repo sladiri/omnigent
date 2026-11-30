@@ -52,7 +52,14 @@ class SessionApi(Protocol):
     def agent_id(self, name: str) -> str: ...
 
     def create(
-        self, *, agent_id: str, host_id: str, workspace: str, title: str, labels: dict[str, str]
+        self,
+        *,
+        agent_id: str,
+        host_id: str,
+        workspace: str,
+        title: str,
+        labels: dict[str, str],
+        managed: bool = False,
     ) -> str: ...
 
     def send(self, session_id: str, text: str, stable_id: str) -> int: ...
@@ -101,17 +108,25 @@ class OmnigentSessions:
         raise SessionError(f"no agent named {name}")
 
     def create(
-        self, *, agent_id: str, host_id: str, workspace: str, title: str, labels: dict[str, str]
+        self,
+        *,
+        agent_id: str,
+        host_id: str,
+        workspace: str,
+        title: str,
+        labels: dict[str, str],
+        managed: bool = False,
     ) -> str:
-        """Create a worker session on an existing host; returns its ID."""
-        body = {
+        """Create a worker session on an existing host, or in a new managed sandbox VM."""
+        body: dict = {
             "agent_id": agent_id,
-            "host_type": "external",
-            "host_id": host_id,
             "workspace": workspace,
             "title": title,
             "labels": labels,
         }
+        body.update(
+            {"host_type": "managed"} if managed else {"host_type": "external", "host_id": host_id}
+        )
         response = self._request("POST", "/v1/sessions", json=body)
         if response.status_code != 201:
             raise SessionError(
