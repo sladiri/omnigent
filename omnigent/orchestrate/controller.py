@@ -1,53 +1,71 @@
-"""Deterministic orchestration loop: Beads owns the task graph, worker session labels own the
-attempts.
+"""Deterministic orchestration loop: Beads owns the task graph, session labels own the attempts.
 
-Every tick rebuilds its view from those two stores, so a restarted controller continues where it
-stopped
-without a second state database. Workers never touch the tracker; only the controller claims and
-closes.
+Every pass rebuilds its view from those stores and the task branches, so a restarted controller
+continues where it stopped without a second state database. Only the controller claims and closes.
 """
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
+
 from omnigent.orchestrate.plan import PLAN_TASK_KEY, PlanError, RunPlan, TaskSpec, parse_tasks
-from omnigent.orchestrate.sessions import Attempt, SessionApi, message_id
+from omnigent.orchestrate.sessions import Attempt, SessionApi, SessionError, message_id
 from omnigent.orchestrate.tracker import Issue, Tracker, TrackerError
 from omnigent.orchestrate.workspace import (
+    Handoff,
     WorkspaceError,
     committed_handoff,
     handoff_file,
+    is_ancestor,
     prepare_worktree,
     run_check,
     task_branch,
+    uncommitted_changes,
+    worktree_path,
 )
 
-LIVE_STATES = frozenset({"dispatched", "rotating"})
+# "fencing": the attempt ended but its runner is not confirmed offline; it still counts as live.
+LIVE_STATES = frozenset({"dispatched", "rotating", "fencing"})
+RETRY_STATES = frozenset({"failed", "cancelled", "blocked"})
 TURN_GRACE_S = 20.0
+MAX_PASS_ERRORS = 10
+PASS_ERRORS = (
+    SessionError,
+    TrackerError,
+    WorkspaceError,
+    httpx.HTTPError,
+    OSError,
+    subprocess.SubprocessError,
+    ValueError,
+)
 
 PROTOCOL = """When you finish, write {handoff} (in the worktree) and commit everything
-(git add -A && git commit):
+(git add -A && git commit); the work must be committed, not only on disk:
 {{"status": "done" | "blocked" | "split" | "partial", "summary": "...", "changed_files": [...],
 "tests": "...", "next": "..."}}
 Use "blocked" with the reason in "summary" if you cannot proceed. If the task is too large for one
-session, do not
-start it: use "split" with "subtasks": [{{"key": "short-key", "title": "...", "brief": "...",
-"depends_on": [...],
-"check": "optional shell command"}}]. Work only in this worktree. Do not push, merge, or edit the
-task tracker."""
+session, do not start it: use "split" with "subtasks": [{{"key": "short-key", "title": "...",
+"brief": "...", "depends_on": [...], "check": "optional shell command"}}]. Work only in this
+worktree. Do not push, merge, or edit the task tracker."""
 
 CHECKPOINT = """Context limit for this worker is reached. Stop at the next safe point.
-Do not start new work.
-Commit your work in progress, then write {handoff} with status "partial", a summary of what is done
-and the
-concrete next steps, commit it, and end your turn. A fresh worker continues from your commit and
-summary."""
+Do not start new work. Commit your work in progress, then write {handoff} with status "partial",
+a summary of what is done and the concrete next steps, commit it, and end your turn. A fresh
+worker continues from your commit and summary."""
+
+
+class RunBusyError(RuntimeError):
+    """Another controller process holds this run."""
 
 
 @dataclass
@@ -79,7 +97,20 @@ def spec_from_issue(key: str, issue: Issue) -> TaskSpec:
 
 
 def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: limit - 20] + "\n[... truncated]"
+    if limit <= 0:
+        return ""
+    return text if len(text) <= limit else text[: max(limit - 20, 0)] + "\n[... truncated]"
+
+
+def dependents(key: str, tasks: dict[str, TaskView]) -> set[str]:
+    """Keys that depend on ``key`` directly or transitively."""
+    found: set[str] = set()
+    frontier = {key}
+    while frontier:
+        nxt = {k for k, v in tasks.items() if set(v.spec.depends_on) & frontier} - found
+        found |= nxt
+        frontier = nxt
+    return found
 
 
 class Controller:
@@ -87,7 +118,7 @@ class Controller:
 
     :param plan: The approved run definition.
     :param tracker: Run-scoped Beads adapter.
-    :param sessions: Omnigent session client.
+    :param sessions: Omnigent session API.
     :param log: Progress sink, e.g. ``print``.
     """
 
@@ -110,9 +141,10 @@ class Controller:
         self.epic: Issue | None = None
         self._agent_id: str | None = None
         self.outcome = "running"
+        # Binds attempts to this repository: another checkout reusing the run ID is not adopted.
+        self.repo_tag = hashlib.sha256(str(plan.repo).encode()).hexdigest()[:16]
 
-    # ---- setup
-    # -------------------------------------------------------------------------------------------
+    # ---- setup and the loop ------------------------------------------------------------------
 
     def setup(self) -> None:
         """Create the epic and the initial graph once; idempotent across restarts."""
@@ -126,10 +158,97 @@ class Controller:
         )
         self._create_tasks(specs)
 
-    def _create_tasks(self, specs: tuple[TaskSpec, ...]) -> dict[str, Issue]:
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the run's lock: a second controller on the same run refuses to start."""
+        root = worktree_path(self.plan.repo, self.plan.run_id, "_").parent
+        root.mkdir(parents=True, exist_ok=True)
+        with open(root / ".controller.lock", "w") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RunBusyError(f"another controller holds run {self.plan.run_id}") from error
+            yield
+
+    def run(self, poll_s: float = 5.0) -> str:
+        """Pass until the run finishes, stops or hits a ceiling; transient errors are retried."""
+        with self.exclusive():
+            errors = 0
+            while True:
+                try:
+                    if self.epic is None:
+                        self.setup()
+                    if not self.step():
+                        return self.outcome
+                    errors = 0
+                except PASS_ERRORS as error:
+                    errors += 1
+                    self.log(f"pass failed ({errors}/{MAX_PASS_ERRORS}): {str(error)[:300]}")
+                    if errors >= MAX_PASS_ERRORS:
+                        self._stop(f"error: {str(error)[:200]}")
+                        return self.outcome
+                time.sleep(poll_s)
+
+    def step(self) -> bool:
+        """One reconciliation pass; ``False`` when the run has stopped (see ``outcome``)."""
+        assert self.epic is not None
+        flags = self.tracker.epic_flags(self.epic)
+        live = [a for a in self.attempts() if a.state in LIVE_STATES]
+        if "orch-cancelled" in flags:
+            self.cancel_live()
+            return self._stop("cancelled")
+        tasks = self._tasks()
+        for attempt in live:
+            view = tasks.get(attempt.task_key)
+            if view is not None:
+                self._monitor(attempt, view)
+        tasks = self._tasks()
+        if all(v.issue.status == "closed" for v in tasks.values()):
+            self.tracker.close(self.epic.id, "all run tasks accepted")
+            return self._stop("completed")
+        dispatched = 0 if "orch-paused" in flags else self._dispatch_ready(tasks, self.attempts())
+        attempts = self.attempts()
+        if any(a.state in LIVE_STATES for a in attempts) or dispatched:
+            return True
+        tasks = self._tasks()
+        blocked = sorted(k for k, v in tasks.items() if v.issue.status == "blocked")
+        if "orch-paused" in flags:
+            return self._stop("paused")
+        if blocked:
+            return self._stop(f"blocked: {', '.join(blocked)}")
+        if len(attempts) >= self.plan.limits.max_launches:
+            return self._stop("launch ceiling reached")
+        waiting = sorted(k for k, v in tasks.items() if v.issue.status != "closed")
+        return self._stop(f"stalled: {', '.join(waiting)}")
+
+    def attempts(self) -> list[Attempt]:
+        return [
+            a
+            for a in self.sessions.run_attempts(self.plan.run_id)
+            if a.labels.get("orch.repo") == self.repo_tag
+        ]
+
+    def cancel_live(self) -> None:
+        """Fence every live attempt; a failed fence stays ``fencing`` and is retried later."""
+        for attempt in self.attempts():
+            if attempt.state in LIVE_STATES:
+                self._finish(attempt, "cancelled", reason="run cancelled")
+
+    def _stop(self, outcome: str) -> bool:
+        self.outcome = outcome
+        self.log(f"run {self.plan.run_id}: {outcome}")
+        return False
+
+    # ---- graph ------------------------------------------------------------------------------
+
+    def _create_tasks(
+        self, specs: tuple[TaskSpec, ...], split_of: str | None = None
+    ) -> dict[str, Issue]:
         assert self.epic is not None
         created = {
-            s.key: self.tracker.ensure_task(self.epic, s.key, s.title, spec_description(s))
+            s.key: self.tracker.ensure_task(
+                self.epic, s.key, s.title, spec_description(s), split_of
+            )
             for s in specs
         }
         known = self._tasks()
@@ -149,98 +268,51 @@ class Controller:
                 views[keys[0]] = TaskView(full, spec_from_issue(keys[0], full))
         return views
 
-    # ---- the loop
-    # ----------------------------------------------------------------------------------------
+    def _path(self, key: str) -> Path:
+        return worktree_path(self.plan.repo, self.plan.run_id, key)
 
-    def run(self, poll_s: float = 5.0) -> str:
-        """Set up, then tick until the run finishes, blocks, hits a ceiling or is cancelled."""
-        self.setup()
-        while self.step():
-            time.sleep(poll_s)
-        return self.outcome
+    # ---- dispatch ---------------------------------------------------------------------------
 
-    def step(self) -> bool:
-        """One reconciliation pass; ``False`` when the run has stopped (see ``outcome``)."""
-        assert self.epic is not None
-        tasks = self._tasks()
-        attempts = self.sessions.run_attempts(self.plan.run_id)
-        flags = self.tracker.epic_flags(self.epic)
-        live = [a for a in attempts if a.state in LIVE_STATES]
-        if "orch-cancelled" in flags:
-            for attempt in live:
-                self._finish(attempt, "cancelled")
-            return self._stop("cancelled")
-        for attempt in live:
-            view = tasks.get(attempt.task_key)
-            if view is not None:
-                self._monitor(attempt, view, tasks)
-        attempts = self.sessions.run_attempts(self.plan.run_id)
-        tasks = self._tasks()
-        if all(v.issue.status == "closed" for v in tasks.values()):
-            self.tracker.close(self.epic.id, "all run tasks accepted")
-            return self._stop("completed")
-        if "orch-paused" not in flags:
-            self._dispatch_ready(tasks, attempts)
-        attempts = self.sessions.run_attempts(self.plan.run_id)
-        if not any(a.state in LIVE_STATES for a in attempts):
-            blocked = [k for k, v in tasks.items() if v.issue.status == "blocked"]
-            if "orch-paused" in flags:
-                return self._stop("paused")
-            if blocked:
-                return self._stop(f"blocked: {', '.join(sorted(blocked))}")
-            if len(attempts) >= self.plan.limits.max_launches:
-                return self._stop("launch ceiling reached")
-        return True
-
-    def _stop(self, outcome: str) -> bool:
-        self.outcome = outcome
-        self.log(f"run {self.plan.run_id}: {outcome}")
-        return False
-
-    # ---- dispatch
-    # ----------------------------------------------------------------------------------------
-
-    def _dispatch_ready(self, tasks: dict[str, TaskView], attempts: list[Attempt]) -> None:
+    def _dispatch_ready(self, tasks: dict[str, TaskView], attempts: list[Attempt]) -> int:
         by_key: dict[str, list[Attempt]] = {}
         for attempt in attempts:
             by_key.setdefault(attempt.task_key, []).append(attempt)
         live = sum(a.state in LIVE_STATES for a in attempts)
-        launches = len(attempts)
+        launches, dispatched = len(attempts), 0
         ready = self.tracker.ready_ids()
         for key, view in sorted(tasks.items()):
             if (
                 live >= self.plan.limits.max_concurrency
                 or launches >= self.plan.limits.max_launches
             ):
-                return
+                break
             own = sorted(by_key.get(key, []), key=lambda a: a.number)
             if any(a.state in LIVE_STATES for a in own):
                 continue
             ours = view.issue.status == "in_progress" and view.issue.assignee == self.tracker.actor
             if view.issue.id not in ready and not ours:
                 continue
-            previous = own[-1] if own else None
-            if previous and not self._may_continue(view, own):
+            if own and not self._may_continue(view, own):
                 continue
-            if self._dispatch(view, len(own) + 1, previous):
-                live += 1
-                launches += 1
+            if self._dispatch(view, len(own) + 1, own[-1] if own else None):
+                live, launches, dispatched = live + 1, launches + 1, dispatched + 1
+        return dispatched
 
     def _may_continue(self, view: TaskView, own: list[Attempt]) -> bool:
         """Whether a task whose last attempt ended may get another one."""
         last = own[-1]
+        if last.state == "done":  # accepted earlier, but the close did not land
+            self.tracker.close(view.issue.id, f"accepted by attempt {last.number}")
+            return False
         rotations = sum(a.state == "partial" for a in own)
-        failures = sum(a.state in ("failed", "cancelled") for a in own)
+        failures = sum(a.state in RETRY_STATES for a in own)
         if last.state == "partial" and rotations > self.plan.limits.max_rotations:
             self._block(view, f"rotation ceiling ({self.plan.limits.max_rotations}) reached")
             return False
-        if last.state in ("failed", "cancelled") and failures > self.plan.limits.max_retries:
+        if last.state in RETRY_STATES and failures > self.plan.limits.max_retries:
             self._block(view, f"retry ceiling ({self.plan.limits.max_retries}) reached")
             return False
-        if last.state == "done":  # accepted earlier, but the close did not land (e.g. a crash)
-            self._accept(last, view, record=False)
-            return False
-        return last.state in ("partial", "failed", "cancelled", "split")
+        return last.state in RETRY_STATES | {"partial", "split"}
 
     def _dispatch(self, view: TaskView, number: int, previous: Attempt | None) -> bool:
         key = view.spec.key
@@ -261,7 +333,7 @@ class Controller:
             check=True,
         ).stdout.strip()
         title = f"orch:{self.plan.run_id}:{key}:a{number}"
-        existing = [a for a in self.sessions.run_attempts(self.plan.run_id) if a.title == title]
+        existing = [a for a in self.attempts() if a.title == title]
         if (
             existing
         ):  # a lost create response: adopt the session instead of starting a second writer
@@ -275,6 +347,7 @@ class Controller:
                 title=title,
                 labels={
                     "orch.run": self.plan.run_id,
+                    "orch.repo": self.repo_tag,
                     "orch.key": key,
                     "orch.task": view.issue.id,
                     "orch.attempt": str(number),
@@ -283,7 +356,7 @@ class Controller:
                     "orch.dispatched_at": str(int(self.clock())),
                 },
             )
-        self._send_brief(session_id, view, number, path, previous)
+        self._send_brief(session_id, view, number, path, previous, failures=0)
         self.log(f"{key}: attempt {number} dispatched as {session_id}")
         return True
 
@@ -294,8 +367,9 @@ class Controller:
         number: int,
         path: Path,
         previous: Attempt | None,
+        failures: int,
     ) -> None:
-        """Deliver the brief; a label records delivery so a restart resends only a lost brief."""
+        """Deliver the brief; a label records delivery, so a restart resends only a lost brief."""
         status = self.sessions.send(
             session_id,
             self._brief(view, path, previous),
@@ -305,225 +379,260 @@ class Controller:
             self.sessions.set_labels(
                 session_id, {"orch.brief": "sent", "orch.dispatched_at": str(int(self.clock()))}
             )
+        else:
+            self.sessions.set_labels(session_id, {"orch.brief_failures": str(failures + 1)})
 
     def _brief(self, view: TaskView, path: Path, previous: Attempt | None) -> str:
         limits, spec = self.plan.limits, view.spec
-        parts = [
+        head = [
             f"You are a worker in automated run {self.plan.run_id}. "
             f"Overall goal: {self.plan.goal}",
             f"Your task ({spec.key}): {spec.title}\n{spec.brief}",
         ]
         if spec.key == PLAN_TASK_KEY and not spec.depends_on:
-            parts.append(
-                f"Decompose the goal into at most {limits.max_tasks - 1} dependency-linked tasks "
-                "that fresh workers can each finish in one session, each with a concrete "
-                "acceptance check. "
-                "Answer with status split; do not implement anything yourself."
+            head.append(
+                f"Decompose the goal into at most {limits.max_tasks - 1} dependency-linked "
+                "tasks that fresh workers can each finish in one session, each with a "
+                "concrete acceptance check. Answer with status split; do not implement "
+                "anything yourself."
             )
         elif spec.key == PLAN_TASK_KEY:
-            parts.append(
-                "All planned tasks are accepted and merged into this worktree. "
-                "Verify that the overall goal "
-                "is met; fix only small integration gaps; report done, or blocked with the gap."
+            head.append(
+                "All planned tasks are accepted and merged into this worktree. Verify that "
+                "the overall goal is met; fix only small integration gaps; report done, or "
+                "blocked with the gap."
             )
         if spec.check:
-            parts.append(f"Acceptance: `{spec.check}` must exit 0 in this worktree.")
-        handoffs = []
-        for dependency in spec.depends_on:
-            found = committed_handoff(
-                self.plan.repo.parent
-                / f".orch-{self.plan.repo.name}-{self.plan.run_id}"
-                / dependency,
-                dependency,
+            head.append(
+                f"Acceptance: `{spec.check}` must exit 0 in this worktree, on committed work."
             )
-            if found:
-                summary = json.dumps(
-                    {k: found[1].get(k) for k in ("summary", "changed_files", "tests")}
-                )
-                handoffs.append(
-                    f"- {dependency} (commit {found[0][:12]}, merged here): "
-                    f"{_clip(summary, limits.handoff_chars)}"
-                )
-        if handoffs:
-            parts.append("Accepted predecessor work:\n" + "\n".join(handoffs))
-        if previous is not None:
-            found = committed_handoff(path, spec.key)
-            note = (
-                _clip(json.dumps(found[1]), limits.handoff_chars)
-                if found
-                else "no committed handoff"
-            )
-            parts.append(
-                f"A previous worker on this task stopped ({previous.state}). Its handoff: {note}\n"
-                "Continue from the committed state; do not redo finished parts."
-            )
-        parts.append(
+        tail = (
             f"Your worktree: {path} (branch {task_branch(self.plan.run_id, spec.key)}).\n"
             + PROTOCOL.format(handoff=handoff_file(spec.key))
         )
-        return _clip("\n\n".join(parts), limits.brief_chars)
+        fixed = "\n\n".join([*head, tail])
+        sections = []
+        handoffs = []
+        for dependency in spec.depends_on:
+            found = committed_handoff(self._path(dependency), dependency)
+            if found:
+                summary = json.dumps(
+                    {k: found.data.get(k) for k in ("summary", "changed_files", "tests")}
+                )
+                handoffs.append((dependency, found.head, summary))
+        budget = limits.brief_chars - len(fixed) - 200
+        if handoffs:  # predecessor summaries share what remains after the fixed parts
+            share = min(limits.handoff_chars, budget // (len(handoffs) + (previous is not None)))
+            sections.append(
+                "Accepted predecessor work:\n"
+                + "\n".join(
+                    f"- {key} (commit {commit[:12]}, merged here): {_clip(text, share)}"
+                    for key, commit, text in handoffs
+                )
+            )
+        if previous is not None:
+            found = committed_handoff(path, spec.key)
+            note = json.dumps(found.data) if found else "no committed handoff"
+            share = min(limits.handoff_chars, budget - sum(map(len, sections)))
+            sections.append(
+                f"A previous worker on this task stopped ({previous.state}). Its handoff: "
+                f"{_clip(note, share)}\nContinue from the committed state; do not redo "
+                "finished parts."
+            )
+        return "\n\n".join([*head, *sections, tail])
 
-    # ---- monitoring
-    # --------------------------------------------------------------------------------------
+    # ---- monitoring -------------------------------------------------------------------------
 
-    def _monitor(self, attempt: Attempt, view: TaskView, tasks: dict[str, TaskView]) -> None:
-        path = (
-            self.plan.repo.parent
-            / f".orch-{self.plan.repo.name}-{self.plan.run_id}"
-            / attempt.task_key
-        )
+    def _monitor(self, attempt: Attempt, view: TaskView) -> None:
+        if attempt.state == "fencing":
+            self._retry_fence(attempt)
+            return
+        path = self._path(attempt.task_key)
+        dispatched = float(attempt.labels.get("orch.dispatched_at", "0"))
+        if self.clock() - dispatched > self.plan.limits.attempt_timeout_s:
+            self._finish(attempt, "failed", reason="attempt timed out without progress")
+            return
         if (
             attempt.labels.get("orch.brief") != "sent"
-        ):  # the controller stopped between create and send
-            own = [
-                a
-                for a in self.sessions.run_attempts(self.plan.run_id)
-                if a.task_key == attempt.task_key
-            ]
+        ):  # stopped between create and send, or refused
+            failures = int(attempt.labels.get("orch.brief_failures", "0"))
+            if failures >= self.plan.limits.max_brief_retries:
+                self._finish(attempt, "failed", reason="brief could not be delivered")
+                return
+            own = [a for a in self.attempts() if a.task_key == attempt.task_key]
             previous = next((a for a in own if a.number == attempt.number - 1), None)
-            self._send_brief(attempt.session_id, view, attempt.number, path, previous)
+            self._send_brief(attempt.session_id, view, attempt.number, path, previous, failures)
             return
-        session = self.sessions.get(attempt.session_id)
-        if session.get("status") == "running":
+        if self.sessions.get(attempt.session_id).get("status") == "running":
             self._maybe_rotate(attempt)
             return
-        dispatched = float(attempt.labels.get("orch.dispatched_at", "0"))
         if self.clock() - dispatched < TURN_GRACE_S or not self.sessions.turn_finished(
             attempt.session_id
         ):
             return
         found = committed_handoff(path, attempt.task_key)
-        if found is None or found[0] == attempt.labels.get("orch.start_commit"):
-            self._nudge(attempt, view, f"no new committed {handoff_file(attempt.task_key)}")
+        start = attempt.labels.get("orch.start_commit", "")
+        if found is None or (start and is_ancestor(path, found.commit, start)):
+            self._nudge(attempt, f"no new committed {handoff_file(attempt.task_key)}")
             return
-        commit, handoff = found
-        status = handoff["status"]
+        status = found.data["status"]
         if status == "done":
+            dirty = uncommitted_changes(path)
+            if dirty:
+                self._nudge(attempt, f"uncommitted changes: {', '.join(dirty[:10])}")
+                return
             if view.spec.check:
                 passed, output = run_check(path, view.spec.check)
                 if not passed:
-                    self._nudge(
-                        attempt, view, f"acceptance check `{view.spec.check}` failed:\n{output}"
-                    )
+                    self._nudge(attempt, f"acceptance check `{view.spec.check}` failed:\n{output}")
                     return
-            self._accept(attempt, view, commit=commit, handoff=handoff)
-        elif status == "partial":
-            self._finish(attempt, "partial")
-            self.tracker.comment(
-                view.issue.id, f"partial handoff {commit[:12]} from {attempt.session_id}"
-            )
-        elif status == "blocked":
-            self._finish(attempt, "blocked")
-            self._block(view, str(handoff.get("summary", "worker reported blocked"))[:400])
-        elif status == "split":
-            self._split(attempt, view, handoff, tasks)
+            self._finish(attempt, "done", found=found)
+        elif status in ("partial", "blocked"):
+            self._finish(attempt, status, found=found)
+        else:
+            self._split(attempt, view, found)
 
     def _maybe_rotate(self, attempt: Attempt) -> None:
         if attempt.state != "dispatched":
             return
         labels = self.sessions.labels(attempt.session_id)
-        tokens, window = (
-            labels.get("omnigent.last_context_tokens"),
-            labels.get("omnigent.last_context_window"),
-        )
-        if not (tokens and window and tokens.isdigit() and window.isdigit() and int(window) > 0):
+        tokens = labels.get("omnigent.last_context_tokens", "")
+        window = labels.get("omnigent.last_context_window", "")
+        if not (tokens.isdigit() and window.isdigit() and int(window) > 0):
             return  # absent telemetry never triggers a rotation; task handoffs still work
         occupancy = int(tokens) / int(window)
         if occupancy < self.plan.limits.context_threshold:
             return
-        self.sessions.set_labels(
-            attempt.session_id, {"orch.state": "rotating", "orch.rotation_at": tokens}
-        )
+        # Send before recording: a crash in between repeats the send, which the stable ID dedupes.
         self.sessions.send(
             attempt.session_id,
             CHECKPOINT.format(handoff=handoff_file(attempt.task_key)),
             message_id(self.plan.run_id, attempt.title, "checkpoint"),
+        )
+        self.sessions.set_labels(
+            attempt.session_id, {"orch.state": "rotating", "orch.rotation_at": tokens}
         )
         self.log(
             f"{attempt.task_key}: attempt {attempt.number} at {occupancy:.0%} context; "
             "checkpoint requested"
         )
 
-    def _nudge(self, attempt: Attempt, view: TaskView, reason: str) -> None:
+    def _nudge(self, attempt: Attempt, reason: str) -> None:
         nudges = int(attempt.labels.get("orch.nudges", "0"))
         if nudges >= self.plan.limits.max_nudges:
-            self._finish(attempt, "failed")
-            self.tracker.comment(view.issue.id, f"attempt {attempt.number} failed: {reason[:500]}")
+            self._finish(attempt, "failed", reason=reason)
             return
-        self.sessions.set_labels(
-            attempt.session_id,
-            {"orch.nudges": str(nudges + 1), "orch.dispatched_at": str(int(self.clock()))},
-        )
         self.sessions.send(
             attempt.session_id,
             f"Not finished: {reason}\n\n"
             + PROTOCOL.format(handoff=handoff_file(attempt.task_key)),
             message_id(self.plan.run_id, attempt.title, "nudge", nudges + 1),
         )
+        self.sessions.set_labels(
+            attempt.session_id,
+            {"orch.nudges": str(nudges + 1), "orch.dispatched_at": str(int(self.clock()))},
+        )
         self.log(f"{attempt.task_key}: attempt {attempt.number} nudged ({reason[:80]})")
 
-    def _finish(self, attempt: Attempt, state: str) -> None:
-        """Fence the worker before recording its end state; a successor never runs beside it."""
-        if not self.sessions.fence(attempt.session_id):
-            self.log(
-                f"{attempt.task_key}: runner of {attempt.session_id} still online; "
-                "keeping it fenced"
-            )
-        self.sessions.set_labels(attempt.session_id, {"orch.state": state})
+    # ---- ending an attempt ------------------------------------------------------------------
 
-    def _accept(
-        self,
-        attempt: Attempt,
-        view: TaskView,
-        *,
-        commit: str | None = None,
-        handoff: dict | None = None,
-        record: bool = True,
+    def _finish(
+        self, attempt: Attempt, state: str, *, reason: str = "", found: Handoff | None = None
     ) -> None:
-        if record:
-            self._finish(attempt, "done")
+        """Record the end, fence the worker, and act only once it is confirmed offline."""
+        labels = {"orch.end_state": state, "orch.end_reason": reason[:500]}
+        if found is not None:
+            labels["orch.result_commit"] = found.head
+        self.sessions.set_labels(attempt.session_id, labels)
+        if self.sessions.fence(attempt.session_id):
+            self._ended(attempt, state, reason, found)
+        else:
+            self.sessions.set_labels(attempt.session_id, {"orch.state": "fencing"})
+            self.log(f"{attempt.task_key}: runner of {attempt.session_id} still online; fencing")
+
+    def _retry_fence(self, attempt: Attempt) -> None:
+        if not self.sessions.fence(attempt.session_id):
+            return
+        state = attempt.labels.get("orch.end_state", "failed")
+        found = committed_handoff(self._path(attempt.task_key), attempt.task_key)
+        self._ended(attempt, state, attempt.labels.get("orch.end_reason", ""), found)
+
+    def _ended(self, attempt: Attempt, state: str, reason: str, found: Handoff | None) -> None:
+        """Effects of a fenced attempt's end; each is safe to repeat after a crash."""
+        self.sessions.set_labels(attempt.session_id, {"orch.state": state})
+        view = self._tasks().get(attempt.task_key)
+        if view is None:
+            return
+        summary = str((found.data if found else {}).get("summary", ""))
+        if state == "done":
+            commit = found.head if found else attempt.labels.get("orch.result_commit", "")
             self.tracker.comment(
                 view.issue.id,
-                f"accepted {commit[:12] if commit else ''} on "
-                f"{task_branch(self.plan.run_id, view.spec.key)}: "
-                f"{str((handoff or {}).get('summary', ''))[:1500]}",
+                f"accepted {commit[:12]} on "
+                f"{task_branch(self.plan.run_id, view.spec.key)}: {summary[:1500]}",
             )
-        if self.tracker.close(view.issue.id, f"accepted by attempt {attempt.number}"):
-            self.log(f"{view.spec.key}: accepted and closed")
-        else:
-            self.log(f"{view.spec.key}: accepted but Beads still sees an open blocker")
+            if self.tracker.close(view.issue.id, f"accepted by attempt {attempt.number}"):
+                self.log(f"{view.spec.key}: accepted and closed")
+            else:
+                self.log(f"{view.spec.key}: accepted but Beads still sees an open blocker")
+        elif state == "partial":
+            self.tracker.comment(view.issue.id, f"partial handoff from attempt {attempt.number}")
+        elif state == "blocked":
+            self._block(view, summary[:400] or "worker reported blocked")
+        elif state == "split":
+            self.tracker.comment(
+                view.issue.id, f"split; waits for {', '.join(view.spec.depends_on)}"
+            )
+            self.tracker.release(view.issue.id)
+            self.log(f"{view.spec.key}: split; now waits for its subtasks")
+        elif reason:
+            self.tracker.comment(
+                view.issue.id, f"attempt {attempt.number} {state}: {reason[:500]}"
+            )
 
-    def _split(
-        self, attempt: Attempt, view: TaskView, handoff: dict, tasks: dict[str, TaskView]
-    ) -> None:
-        try:
-            specs = parse_tasks(
-                handoff.get("subtasks") or [], existing=set(tasks), limits=self.plan.limits
-            )
-        except PlanError as error:
-            self._nudge(attempt, view, f"invalid split: {error}")
+    def _split(self, attempt: Attempt, view: TaskView, found: Handoff) -> None:
+        """Create the proposed subtasks once; resumable after a crash at any step."""
+        tasks = self._tasks()  # fresh: another split may have run earlier in this pass
+        parent = view.spec.key
+        proposed = found.data.get("subtasks")
+        if not isinstance(proposed, list) or not proposed:
+            self._nudge(attempt, "invalid split: subtasks must be a non-empty list")
             return
+        already = {k for k, v in tasks.items() if f"orch-split-of:{parent}" in v.issue.labels}
+        fresh = [t for t in proposed if not (isinstance(t, dict) and t.get("key") in already)]
         try:
-            created = self._create_tasks(specs)
-            for issue in created.values():
-                self.tracker.add_dependency(view.issue.id, issue.id)
+            specs = (
+                parse_tasks(fresh, existing=set(tasks), limits=self.plan.limits) if fresh else ()
+            )
+            forbidden = {parent} | dependents(parent, tasks)
+            for spec in specs:
+                if set(spec.depends_on) & forbidden:
+                    raise PlanError(
+                        f"subtask {spec.key} depends on {parent} or a task waiting for it"
+                    )
+        except PlanError as error:
+            self._nudge(attempt, f"invalid split: {error}")
+            return
+        keys = [str(t["key"]) for t in proposed if isinstance(t, dict) and t.get("key") in already]
+        keys += [s.key for s in specs]
+        try:
+            self._create_tasks(tuple(specs), split_of=parent)
+            tasks = self._tasks()
+            for key in keys:
+                self.tracker.add_dependency(view.issue.id, tasks[key].issue.id)
             waits = TaskSpec(
-                view.spec.key,
+                parent,
                 view.spec.title,
                 view.spec.brief,
-                view.spec.depends_on + tuple(created),
+                tuple(dict.fromkeys([*view.spec.depends_on, *keys])),
                 view.spec.check,
             )
             self.tracker.describe(view.issue.id, spec_description(waits))
         except TrackerError as error:
-            self._nudge(attempt, view, f"split rejected by the tracker: {error}")
+            self._nudge(attempt, f"split rejected by the tracker: {error}")
             return
-        self._finish(attempt, "split")
-        self.tracker.comment(
-            view.issue.id, f"split into {', '.join(created)}; this task now waits for them"
-        )
-        self.tracker.release(view.issue.id)
-        self.log(f"{view.spec.key}: split into {', '.join(created)}")
+        self.log(f"{parent}: split into {', '.join(keys)}")
+        self._finish(attempt, "split", found=found)
 
     def _block(self, view: TaskView, reason: str) -> None:
         self.tracker.block(view.issue.id, reason)

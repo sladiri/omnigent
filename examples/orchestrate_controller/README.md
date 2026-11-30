@@ -13,26 +13,30 @@ policies, the `workflow_journal` tool and the web UI are unchanged.
 | Git task branches (`orch/<run>/<task>`) | The work and `.orch/<task>.json` handoffs | Artifacts |
 
 The controller is an external process that uses the session API with the stored CLI login. Each pass
-rebuilds its view from the three stores, so a restarted controller continues the run. Only the
-controller claims, closes or changes Beads issues; workers see a bounded brief and their worktree.
+rebuilds its view from the three stores, so a restarted controller continues the run. A file lock
+lets only one controller work a run. Only the controller claims, closes or changes Beads issues.
 
 - **Dispatch:** a ready task is claimed (`br update --claim`; a second actor is refused) and gets a
   worktree with every predecessor branch merged. The attempt is a new session titled
   `orch:<run>:<task>:a<n>`. A lost create response is adopted on the next pass, and the brief carries a
   deterministic `stable_id`.
-- **Handoff:** the worker commits `.orch/<task>.json` (`done`, `partial`, `blocked` or `split`). `done`
-  must pass the task's `check` command before the controller closes the task. Successors receive each
+- **Handoff:** the worker commits `.orch/<task>.json` (`done`, `partial`, `blocked` or `split`). A
+  handoff counts only when that file changed after the attempt's start commit. `done` requires a
+  clean worktree (all work committed) and must pass the task's `check` before the task closes. Successors receive each
   direct predecessor's summary (bounded), not transcripts.
 - **Rotation:** while a worker runs, the controller reads `omnigent.last_context_tokens/window`. At
-  `context_threshold` it sends one checkpoint request. The worker commits a `partial` handoff, the
-  controller fences it (`omnigent.closed` label, `stop_session`, runner offline) and starts the next
-  attempt in the same worktree. Missing telemetry never rotates.
+  `context_threshold` it sends one checkpoint request. The worker commits a `partial` handoff and the
+  next attempt starts in the same worktree. Missing telemetry never rotates.
+- **Fencing:** every attempt ends with the `omnigent.closed` label and `stop_session`. The end takes
+  effect only once the runner is offline; until then the attempt stays `fencing` and no successor
+  starts. An attempt without progress for `attempt_timeout_s` fails and counts toward retries.
 - **Decomposition:** a run without tasks starts a `plan` task. Its `split` subtasks are validated (keys,
   dependencies, cycles, `max_tasks`) and added to Beads. The plan task then waits for them and runs again
   to verify the integrated result.
 - **Control:** `pause`, `resume` and `cancel` set labels on the run epic, so they survive restarts.
-  `cancel` fences live workers. Launch, retry, rotation, concurrency and task ceilings are counted from
-  the stores.
+  `cancel` fences live workers, also without a running controller. Launch, retry, rotation,
+  concurrency and task ceilings are counted from the stores. A run that can make no progress stops
+  with `blocked: ...` or `stalled: ...` instead of polling forever.
 
 ## Use
 
@@ -74,6 +78,12 @@ Codex was not tested (no funded OpenAI key).
 | C fresh session, same workspace | Covered by rotation: the next attempt reuses the task worktree with committed and uncommitted work. Managed Microsandbox hosts: see the laptop proof of concept (a second session on a managed host works, but deleting either session removes the VM). |
 
 ## Limitations
+
+- Worker scope (work only in the worktree, no push, no tracker edits) is requested in the brief, not
+  enforced. Workers on a local host run as the user; isolation needs Microsandbox placement.
+- Task `check` commands from a planner's split run on the controller's host. That adds no privilege
+  while workers share the host, but must be revisited before workers move into isolated VMs.
+- The controller does not start itself after a reboot: run `start` again; it continues the run.
 
 - Write scopes are not validated: parallel tasks that create the same file make the fan-in merge
   conflict, and the dependent task is blocked then.
