@@ -618,6 +618,7 @@ def test_managed_workers_receive_and_return_work_through_the_remote(tracked_repo
         url, branch = session["workspace"].split("#")
         key, number = session["labels"]["orch.key"], session["labels"]["orch.attempt"]
         assert session["managed"] and f"git push origin HEAD:{branch}" in text
+        assert "Your worktree: the current directory" in text, "no host path inside the VM"
         clone = tmp_path / f"vm-{key}-{number}"
         subprocess.run(["git", "clone", "-q", "--branch", branch, url, str(clone)], check=True)
         if key == "b":
