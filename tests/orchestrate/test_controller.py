@@ -12,7 +12,7 @@ from omnigent.orchestrate.controller import Controller, RunBusyError
 from omnigent.orchestrate.plan import Limits, RunPlan, TaskSpec
 from omnigent.orchestrate.sessions import Attempt
 from omnigent.orchestrate.tracker import Tracker
-from omnigent.orchestrate.workspace import handoff_file
+from omnigent.orchestrate.workspace import handoff_file, push_remote_branch
 from tests.tools.test_workflow_operations import repository as repository
 
 pytestmark = pytest.mark.skipif(shutil.which("br") is None, reason="needs the Beads CLI (br)")
@@ -658,3 +658,29 @@ def test_managed_workers_receive_and_return_work_through_the_remote(tracked_repo
         check=True,
     ).stdout
     assert json.loads(shown)["status"] == "done"
+
+
+def test_token_pushes_ignore_user_url_rewrites(tmp_path, monkeypatch):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", str(clone)], check=True)
+    commit = ["-c", "user.name=t", "-c", "user.email=t@x", "-c", "commit.gpgsign=false"]
+    subprocess.run(
+        ["git", "-C", str(clone), *commit, "commit", "-q", "--allow-empty", "-m", "base"],
+        check=True,
+    )
+    user_config = tmp_path / "gitconfig"  # like a global https -> ssh rewrite
+    user_config.write_text(f'[url "{tmp_path}/missing/"]\n\tinsteadOf = {remote}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user_config))
+    monkeypatch.setenv("ORCH_GIT_TOKEN", "token")
+
+    push_remote_branch(clone, str(remote), "orch/r1/a")
+
+    listed = subprocess.run(
+        ["git", "--git-dir", str(remote), "branch", "--list", "orch/r1/a"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "orch/r1/a" in listed
