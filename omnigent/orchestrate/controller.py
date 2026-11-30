@@ -177,6 +177,7 @@ class Controller:
         attempts = self.sessions.run_attempts(self.plan.run_id)
         tasks = self._tasks()
         if all(v.issue.status == "closed" for v in tasks.values()):
+            self.tracker.close(self.epic.id, "all run tasks accepted")
             return self._stop("completed")
         if "orch-paused" not in flags:
             self._dispatch_ready(tasks, attempts)

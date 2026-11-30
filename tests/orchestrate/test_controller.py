@@ -186,6 +186,8 @@ def test_fan_in_task_gets_both_handoffs_and_merged_work(tracked_repository):
 
     assert drive(controller) == "completed"
     assert set(statuses(controller).values()) == {"closed"}
+    assert controller.epic is not None
+    assert controller.tracker.show(controller.epic.id).status == "closed"
     assert (
         "- a (commit" in briefs["c"]
         and "- b (commit" in briefs["c"]
