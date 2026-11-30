@@ -82,7 +82,15 @@ class FakeSessions:
         return {"status": session["status"], "runner_online": not session["fenced"]}
 
     def labels(self, session_id):
-        return dict(self.sessions[session_id]["labels"])
+        session = self.sessions[session_id]
+        if session.get("readings"):  # scripted context growth: one reading per poll
+            session["labels"].update(
+                {
+                    "omnigent.last_context_tokens": session["readings"].pop(0),
+                    "omnigent.last_context_window": "1000",
+                }
+            )
+        return dict(session["labels"])
 
     def set_labels(self, session_id, labels):
         self.sessions[session_id]["labels"].update(labels)
@@ -209,9 +217,10 @@ def test_context_rotation_fences_the_worker_and_continues_from_its_commit(tracke
             commit(session["path"], "partial", {"part1.txt": "1"}, next="write part2.txt")
             return "idle"
         if session["labels"]["orch.attempt"] == "1":
-            session["labels"].update(
-                {"omnigent.last_context_tokens": "600", "omnigent.last_context_window": "1000"}
-            )
+            session["readings"] = [
+                "100",
+                "600",
+            ]  # starting context, then growth past the threshold
             return "running"
         assert "previous worker" in text and "write part2.txt" in text
         assert (session["path"] / "part1.txt").exists()
@@ -566,3 +575,33 @@ def test_brief_keeps_protocol_and_worktree_when_handoffs_are_long(tracked_reposi
     assert drive(controller) == "completed"
     assert len(briefs[0]) <= 3200 and "Your worktree:" in briefs[0] and ".orch/c.json" in briefs[0]
     assert "- a (commit" in briefs[0] and "- b (commit" in briefs[0]
+
+
+def test_a_threshold_below_the_starting_context_does_not_loop(tracked_repository):
+    readings = iter([("26000", "258000"), ("27000", "258000"), ("40000", "258000")])
+
+    def worker(session, text):
+        if text.startswith("Context limit"):
+            commit(session["path"], "partial")
+            return "idle"
+        if session["labels"]["orch.attempt"] == "1":
+            return "running"
+        commit(session["path"], "done")
+        return "idle"
+
+    controller, sessions = make_controller(
+        tracked_repository, {"t": worker}, [TaskSpec("t", "T", "Work")], context_threshold=0.08
+    )
+    controller.setup()
+    controller.step()  # dispatch attempt 1
+    for _ in range(3):
+        tokens, window = next(readings)
+        sessions.sessions["s1"]["labels"].update(
+            {"omnigent.last_context_tokens": tokens, "omnigent.last_context_window": window}
+        )
+        controller.step()
+        if sessions.sessions["s1"]["labels"]["orch.state"] != "dispatched":
+            break
+    first = sessions.sessions["s1"]["labels"]
+    assert first["orch.ctx_base"] == "26000"
+    assert first["orch.rotation_at"] == "40000", "rotated only after the context grew"

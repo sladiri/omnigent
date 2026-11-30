@@ -501,7 +501,21 @@ class Controller:
         if not (tokens.isdigit() and window.isdigit() and int(window) > 0):
             return  # absent telemetry never triggers a rotation; task handoffs still work
         occupancy = int(tokens) / int(window)
-        if occupancy < self.plan.limits.context_threshold:
+        base = labels.get("orch.ctx_base", "")
+        if not base.isdigit():  # first reading of this attempt: its starting context
+            self.sessions.set_labels(attempt.session_id, {"orch.ctx_base": tokens})
+            if occupancy >= self.plan.limits.context_threshold:
+                self.log(
+                    f"{attempt.task_key}: a fresh attempt already uses {occupancy:.0%} of the "
+                    "context; the threshold is below the starting context"
+                )
+            return
+        grown = (int(tokens) - int(base)) / int(window)
+        # Rotating without growth would only restart the same starting context: a rotation loop.
+        if (
+            occupancy < self.plan.limits.context_threshold
+            or grown < self.plan.limits.min_rotation_growth
+        ):
             return
         # Send before recording: a crash in between repeats the send, which the stable ID dedupes.
         self.sessions.send(
