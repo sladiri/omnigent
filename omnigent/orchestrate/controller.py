@@ -423,8 +423,10 @@ class Controller:
             head.append(
                 f"Acceptance: `{spec.check}` must exit 0 in this worktree, on committed work."
             )
+        # A managed worker works in its own clone; the controller's path does not exist there.
+        workspace = "the current directory" if self.plan.remote else str(path)
         tail = (
-            f"Your worktree: {path} (branch {task_branch(self.plan.run_id, spec.key)}).\n"
+            f"Your worktree: {workspace} (branch {task_branch(self.plan.run_id, spec.key)}).\n"
             + PROTOCOL.format(handoff=handoff_file(spec.key), save=self._save(spec.key))
         )
         fixed = "\n\n".join([*head, tail])
