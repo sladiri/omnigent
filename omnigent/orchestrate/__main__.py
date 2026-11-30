@@ -22,7 +22,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     plan = load_plan(args.run_file)
     tracker = Tracker(plan.repo, plan.run_id)
-    controller = Controller(plan, tracker, OmnigentSessions(plan.server))
+    controller = Controller(
+        plan, tracker, OmnigentSessions(plan.server), log=lambda line: print(line, flush=True)
+    )
     if args.command == "start":
         outcome = controller.run(args.poll)
         return 0 if outcome == "completed" else 1
