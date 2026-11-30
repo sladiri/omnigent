@@ -179,7 +179,7 @@ class OmnigentSessions:
             "search_scope": "title",
             "include_archived": "true",
             "limit": 500,
-            "visibility": "all",
+            "visibility": "mine",  # only this user's sessions can be attempts of the run
             "kind": "any",
         }
         found = self._request("GET", "/v1/sessions", params=params).json().get("data", [])

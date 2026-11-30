@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from omnigent.workflows.operations import _git
@@ -11,6 +12,7 @@ from omnigent.workflows.operations import _git
 HANDOFF_DIR = ".orch"
 HANDOFF_STATUSES = frozenset({"done", "partial", "blocked", "split"})
 CHECK_TIMEOUT_S = 600
+MAX_HANDOFF_BYTES = 64 * 1024
 
 
 class WorkspaceError(RuntimeError):
@@ -117,30 +119,57 @@ def prepare_worktree(
     return path
 
 
-def committed_handoff(path: Path, key: str) -> tuple[str, dict] | None:
-    """The handoff committed at the worktree's HEAD, as ``(commit, handoff)``; ``None`` when absent
-    or invalid.
+@dataclass(frozen=True)
+class Handoff:
+    """A committed handoff: worktree HEAD, the commit that last changed the file, and its data."""
+
+    head: str
+    commit: str
+    data: dict
+
+
+def _git_out(path: Path, *args: str) -> str | None:
+    done = subprocess.run(
+        ["git", "-C", str(path), *args], capture_output=True, text=True, check=False
+    )
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def committed_handoff(path: Path, key: str) -> Handoff | None:
+    """The handoff committed in the worktree; ``None`` when absent, oversized or malformed.
 
     Only committed handoffs count: an uncommitted file is not a durable artifact.
     """
-    head = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-    )
-    shown = subprocess.run(
-        ["git", "-C", str(path), "show", f"HEAD:{handoff_file(key)}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if head.returncode or shown.returncode:
+    head = _git_out(path, "rev-parse", "HEAD")
+    commit = _git_out(path, "log", "-1", "--format=%H", "--", handoff_file(key))
+    size = _git_out(path, "cat-file", "-s", f"HEAD:{handoff_file(key)}")
+    if not head or not commit or not size or int(size) > MAX_HANDOFF_BYTES:
         return None
     try:
-        handoff = json.loads(shown.stdout)
-    except ValueError:
+        data = json.loads(_git_out(path, "show", f"HEAD:{handoff_file(key)}") or "")
+    except (ValueError, RecursionError):
         return None
-    if not isinstance(handoff, dict) or handoff.get("status") not in HANDOFF_STATUSES:
+    if not isinstance(data, dict) or data.get("status") not in HANDOFF_STATUSES:
         return None
-    return head.stdout.strip(), handoff
+    return Handoff(head, commit, data)
+
+
+def is_ancestor(path: Path, older: str, newer: str) -> bool:
+    """Whether ``older`` is ``newer`` or one of its ancestors."""
+    return (
+        subprocess.run(
+            ["git", "-C", str(path), "merge-base", "--is-ancestor", older, newer],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def uncommitted_changes(path: Path) -> list[str]:
+    """Paths with uncommitted or untracked changes; acceptance requires none."""
+    status = _git_out(path, "status", "--porcelain") or ""
+    return [line[3:] for line in status.splitlines() if line.strip()]
 
 
 def run_check(path: Path, command: str) -> tuple[bool, str]:

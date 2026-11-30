@@ -152,7 +152,7 @@ class Tracker:
         created = self._issue(
             self._br(
                 "create",
-                goal[:200],
+                f"--title={' '.join(goal.split())[:200]}",
                 "-t",
                 "epic",
                 "-l",
@@ -163,21 +163,29 @@ class Tracker:
         )
         return self.show(created.id)
 
-    def ensure_task(self, epic: Issue, key: str, title: str, description: str) -> Issue:
-        """Return the task issue for ``key``, creating it once under the epic."""
+    def ensure_task(
+        self, epic: Issue, key: str, title: str, description: str, split_of: str | None = None
+    ) -> Issue:
+        """Return the task issue for ``key``, creating it once under the epic.
+
+        :param split_of: Key of the task whose split proposed this one, recorded as a label.
+        """
         existing = self.find(f"orch-task:{key}")
         if existing:
             return existing
+        labels = f"orch,{self.run_label},orch-task:{key}" + (
+            f",orch-split-of:{split_of}" if split_of else ""
+        )
         created = self._issue(
             self._br(
                 "create",
-                title,
+                f"--title={title}",
                 "-t",
                 "task",
                 "--parent",
                 epic.id,
                 "-l",
-                f"orch,{self.run_label},orch-task:{key}",
+                labels,
                 "-d",
                 description,
             )
@@ -241,7 +249,7 @@ class Tracker:
     def block(self, issue_id: str, reason: str) -> None:
         """Mark a task blocked with a reason; the run stops dispatching it."""
         self.show(issue_id)
-        self._br("update", issue_id, "--status", "blocked")
+        self._br("update", issue_id, "--status", "blocked", "--assignee", "")
         self.comment(issue_id, f"blocked: {reason}")
 
     def epic_flags(self, epic: Issue) -> frozenset[str]:

@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from omnigent.orchestrate.controller import Controller
+from omnigent.orchestrate.controller import Controller, RunBusyError
 from omnigent.orchestrate.plan import load_plan
 from omnigent.orchestrate.sessions import OmnigentSessions
 from omnigent.orchestrate.tracker import Tracker
@@ -26,13 +26,18 @@ def main(argv: list[str] | None = None) -> int:
         plan, tracker, OmnigentSessions(plan.server), log=lambda line: print(line, flush=True)
     )
     if args.command == "start":
-        outcome = controller.run(args.poll)
+        try:
+            outcome = controller.run(args.poll)
+        except RunBusyError as error:
+            print(error)
+            return 2
         return 0 if outcome == "completed" else 1
     epic = tracker.ensure_epic(plan.goal)
     if args.command in ("pause", "resume"):
         tracker.set_flag(epic, "orch-paused", args.command == "pause")
     elif args.command == "cancel":
         tracker.set_flag(epic, "orch-cancelled", True)
+        controller.cancel_live()  # also when no controller is running
     controller.epic = epic
     tasks = {key: view.issue.status for key, view in controller._tasks().items()}
     attempts = [
