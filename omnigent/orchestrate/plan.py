@@ -78,6 +78,8 @@ class RunPlan:
     agent: str = "claude-native-ui"
     tasks: tuple[TaskSpec, ...] = ()
     limits: Limits = field(default_factory=Limits)
+    # Managed placement: workers run in sandbox VMs that clone task branches from this remote.
+    remote: str | None = None
 
 
 def parse_tasks(
@@ -172,9 +174,14 @@ def load_plan(path: Path) -> RunPlan:
     )
     if not isinstance(data, dict):
         raise PlanError("run definition must be a mapping")
-    for name in ("run_id", "goal", "repo", "base", "server", "host_id"):
+    remote = data.get("remote")
+    for name in ("run_id", "goal", "repo", "base", "server") + (() if remote else ("host_id",)):
         if not data.get(name):
             raise PlanError(f"missing {name}")
+    if remote and not (
+        str(remote).startswith(("https://", "git@")) and "@" not in str(remote)[8:]
+    ):
+        raise PlanError("remote must be an https:// or git@ repository URL without credentials")
     run_id = str(data["run_id"])
     if not KEY_PATTERN.match(run_id):
         raise PlanError(f"invalid run_id {run_id!r}")
@@ -192,8 +199,9 @@ def load_plan(path: Path) -> RunPlan:
         Path(data["repo"]).expanduser().resolve(),
         str(data["base"]),
         str(data["server"]).rstrip("/"),
-        str(data["host_id"]),
+        str(data.get("host_id") or ""),
         str(data.get("agent") or "claude-native-ui"),
         tasks,
         limits,
+        str(remote) if remote else None,
     )
