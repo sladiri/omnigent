@@ -35,6 +35,11 @@ def test_graph_with_fan_in_is_accepted():
         ([{"key": "a", "title": "", "brief": "x"}], set(), "title"),
         ([_task(f"t{n}") for n in range(3)], {"x", "y"}, "max_tasks"),
         ([], set(), "non-empty"),
+        ([_task("a") | {"depends_on": "b"}], set(), "list of keys"),
+        ([_task("a") | {"check": ["rm"]}], set(), "check must be"),
+        ([_task("a") | {"title": "--force"}], set(), "invalid title"),
+        ([_task("a") | {"brief": "x" * 5000}], set(), "brief exceeds"),
+        ([{"key": 7, "title": "t", "brief": "b"}], set(), "invalid task key"),
     ],
 )
 def test_invalid_graphs_are_rejected(raw, existing, message):

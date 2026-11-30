@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.orchestrate.controller import Controller
+from omnigent.orchestrate.controller import Controller, RunBusyError
 from omnigent.orchestrate.plan import Limits, RunPlan, TaskSpec
 from omnigent.orchestrate.sessions import Attempt
 from omnigent.orchestrate.tracker import Tracker
@@ -36,6 +36,7 @@ class FakeSessions:
 
     def __init__(self, behaviors):
         self.behaviors, self.sessions, self.created = behaviors, {}, []
+        self.fence_failures: dict[str, int] = {}  # session -> fences that report "still online"
 
     def agent_id(self, name):
         return "agent-1"
@@ -88,6 +89,10 @@ class FakeSessions:
 
     def fence(self, session_id, *, timeout=60.0):
         session = self.sessions[session_id]
+        session["labels"]["omnigent.closed"] = "true"
+        if self.fence_failures.get(session_id, 0) > 0:
+            self.fence_failures[session_id] -= 1
+            return False
         session.update(fenced=True, status="idle")
         session["labels"]["omnigent.closed"] = "true"
         return True
@@ -382,3 +387,182 @@ def test_pause_stops_new_dispatches(tracked_repository):
     assert controller.epic is not None
     controller.tracker.set_flag(controller.epic, "orch-paused", True)
     assert controller.step() is False and controller.outcome == "paused" and not sessions.sessions
+
+
+def test_unconfirmed_fence_keeps_the_attempt_live_until_the_runner_is_offline(tracked_repository):
+    def worker(session, text):
+        number = session["labels"]["orch.attempt"]
+        commit(session["path"], "partial" if number == "1" else "done", {f"part{number}.txt": "x"})
+
+    controller, sessions = make_controller(
+        tracked_repository, {"t": worker}, [TaskSpec("t", "T", "Work")]
+    )
+    sessions.fence_failures["s1"] = 2
+    controller.setup()
+    controller.step()  # dispatch
+    controller.step()  # partial handoff, fence fails
+    assert (
+        sessions.sessions["s1"]["labels"]["orch.state"] == "fencing"
+        and len(sessions.sessions) == 1
+    )
+    controller.step()  # fence fails again: still no successor
+    assert len(sessions.sessions) == 1
+    assert drive(controller) == "completed"
+    assert sessions.created[1]["siblings_fenced"]
+
+
+def test_done_with_uncommitted_work_is_not_accepted(tracked_repository):
+    def worker(session, text):
+        path = session["path"]
+        if "uncommitted changes" in text:
+            commit(path, "done")
+            return
+        (path / "code.txt").write_text("not committed")
+        handoff = path / handoff_file("t")
+        handoff.parent.mkdir(exist_ok=True)
+        handoff.write_text(json.dumps({"status": "done", "summary": "done"}))
+        subprocess.run(["git", "-C", str(path), "add", str(handoff)], check=True)
+        subprocess.run(
+            ["git", "-C", str(path), "-c", "commit.gpgsign=false", "commit", "-qm", "h"],
+            check=True,
+        )
+
+    controller, sessions = make_controller(
+        tracked_repository, {"t": worker}, [TaskSpec("t", "T", "Work", check="test -f code.txt")]
+    )
+    assert drive(controller) == "completed"
+    assert any("uncommitted changes" in m for m in sessions.sessions["s1"]["messages"])
+
+
+def test_an_earlier_attempts_handoff_is_not_taken_as_the_new_result(tracked_repository):
+    def worker(session, text):
+        path, number = session["path"], session["labels"]["orch.attempt"]
+        if number == "1":
+            commit(path, "partial", {"a.txt": "1"})
+        elif "Not finished" not in text:  # attempt 2 commits work but writes no handoff
+            (path / "b.txt").write_text("2")
+            subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(path), "-c", "commit.gpgsign=false", "commit", "-qm", "wip"],
+                check=True,
+            )
+        else:
+            commit(path, "done")
+
+    controller, sessions = make_controller(
+        tracked_repository, {"t": worker}, [TaskSpec("t", "T", "Work")], max_rotations=1
+    )
+    assert drive(controller) == "completed"
+    second = sessions.sessions["s2"]
+    assert any(m.startswith("Not finished: no new committed") for m in second["messages"])
+    assert second["labels"]["orch.state"] == "done"
+
+
+def test_split_is_resumable_and_rejects_subtasks_that_wait_for_their_parent(tracked_repository):
+    proposals = iter(
+        [
+            [{"key": "x", "title": "X", "brief": "b", "depends_on": ["plan"]}],
+            [
+                {"key": "x", "title": "X", "brief": "Write x"},
+                {"key": "y", "title": "Y", "brief": "Write y"},
+            ],
+        ]
+    )
+
+    def plan(session, text):
+        if "All planned tasks are accepted" in text:
+            commit(session["path"], "done")
+        else:
+            commit(session["path"], "split", subtasks=next(proposals))
+
+    def write(name):
+        return lambda session, text: commit(session["path"], "done", {f"{name}.txt": name})
+
+    controller, sessions = make_controller(
+        tracked_repository, {"plan": plan, "x": write("x"), "y": write("y")}, max_nudges=1
+    )
+    controller.setup()
+    controller.step()  # dispatch plan
+    controller.step()  # first split depends on its parent: rejected with a nudge
+    assert "depends on plan" in sessions.sessions["s1"]["messages"][-1]
+    original = controller.tracker.ensure_task
+
+    def crash_after_first(*args, **kwargs):  # the controller dies part-way through the split
+        controller.tracker.ensure_task = original
+        original(*args, **kwargs)
+        raise OSError("controller killed")
+
+    controller.tracker.ensure_task = crash_after_first
+    with pytest.raises(OSError):
+        controller.step()
+    assert drive(controller) == "completed"
+    assert set(statuses(controller)) == {"plan", "x", "y"}
+
+
+def test_a_resolved_block_is_retried_and_a_stuck_run_stops(tracked_repository):
+    answers = iter(["blocked", "done"])
+
+    def worker(session, text):
+        commit(session["path"], next(answers))
+
+    controller, _ = make_controller(
+        tracked_repository, {"t": worker}, [TaskSpec("t", "T", "Work")], max_retries=1
+    )
+    assert drive(controller) == "blocked: t"
+    issue = controller._tasks()["t"].issue
+    assert issue.assignee in (None, "")
+    subprocess.run(
+        ["br", "update", issue.id, "--status", "open"],
+        cwd=tracked_repository,
+        check=True,
+        capture_output=True,
+    )
+    restarted, _ = make_controller(tracked_repository, {"t": worker}, [TaskSpec("t", "T", "Work")])
+    restarted.sessions = controller.sessions
+    assert drive(restarted) == "completed"
+
+
+def test_an_attempt_without_progress_times_out(tracked_repository):
+    controller, sessions = make_controller(
+        tracked_repository,
+        {"t": lambda session, text: "running"},
+        [TaskSpec("t", "T", "Work")],
+        attempt_timeout_s=100,
+        max_retries=0,
+    )
+    assert drive(controller) == "blocked: t"
+    assert sessions.sessions["s1"]["labels"]["orch.state"] == "failed"
+    assert sessions.sessions["s1"]["fenced"]
+
+
+def test_a_second_controller_on_the_same_run_refuses_to_start(tracked_repository):
+    first, _ = make_controller(tracked_repository, {}, [TaskSpec("t", "T", "Work")])
+    second, _ = make_controller(tracked_repository, {}, [TaskSpec("t", "T", "Work")])
+    with first.exclusive(), pytest.raises(RunBusyError):
+        with second.exclusive():
+            pass
+
+
+def test_brief_keeps_protocol_and_worktree_when_handoffs_are_long(tracked_repository):
+    def long_summary(name):
+        return lambda session, text: commit(
+            session["path"], "done", {f"{name}.txt": name}, summary="x" * 5000
+        )
+
+    briefs = []
+
+    def last(session, text):
+        briefs.append(text)
+        commit(session["path"], "done")
+
+    tasks = [TaskSpec("a", "A", "a"), TaskSpec("b", "B", "b"), TaskSpec("c", "C", "c", ("a", "b"))]
+    controller, _ = make_controller(
+        tracked_repository,
+        {"a": long_summary("a"), "b": long_summary("b"), "c": last},
+        tasks,
+        brief_chars=3000,
+        handoff_chars=3000,
+    )
+    assert drive(controller) == "completed"
+    assert len(briefs[0]) <= 3200 and "Your worktree:" in briefs[0] and ".orch/c.json" in briefs[0]
+    assert "- a (commit" in briefs[0] and "- b (commit" in briefs[0]

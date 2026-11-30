@@ -12,6 +12,7 @@ import yaml
 
 KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 PLAN_TASK_KEY = "plan"
+MAX_TITLE_CHARS, MAX_BRIEF_CHARS, MAX_CHECK_CHARS = 200, 4000, 500
 
 
 class PlanError(ValueError):
@@ -49,6 +50,8 @@ class Limits:
     context_threshold: float = 0.5
     handoff_chars: int = 3000
     brief_chars: int = 12000
+    attempt_timeout_s: int = 3600
+    max_brief_retries: int = 3
 
 
 @dataclass(frozen=True)
@@ -91,18 +94,37 @@ def parse_tasks(
     if not isinstance(raw, list) or not raw:
         raise PlanError("a task list must be a non-empty list")
     tasks = []
-    for item in raw:
+    for item in raw:  # proposals come from agents: validate types and sizes, never trust them
         if not isinstance(item, dict):
-            raise PlanError(f"task entry is not an object: {item!r}")
-        key = str(item.get("key", ""))
-        if not KEY_PATTERN.match(key) or key == PLAN_TASK_KEY:
-            raise PlanError(f"invalid task key {key!r}")
-        title, brief = str(item.get("title") or "").strip(), str(item.get("brief") or "").strip()
-        if not title or not brief:
-            raise PlanError(f"task {key} needs a title and a brief")
-        depends = tuple(str(d) for d in item.get("depends_on") or ())
+            raise PlanError(f"task entry is not an object: {str(item)[:80]!r}")
+        key, title, brief = item.get("key"), item.get("title"), item.get("brief")
+        if not isinstance(key, str) or not KEY_PATTERN.match(key) or key == PLAN_TASK_KEY:
+            raise PlanError(f"invalid task key {str(key)[:60]!r}")
+        if (
+            not isinstance(title, str)
+            or not isinstance(brief, str)
+            or not title.strip()
+            or not brief.strip()
+        ):
+            raise PlanError(f"task {key} needs a title and a brief (strings)")
+        title = title.strip()
+        if (
+            title.startswith("-")
+            or any(ord(c) < 32 for c in title)
+            or len(title) > MAX_TITLE_CHARS
+        ):
+            raise PlanError(f"task {key} has an invalid title")
+        if len(brief) > MAX_BRIEF_CHARS:
+            raise PlanError(f"task {key} brief exceeds {MAX_BRIEF_CHARS} characters")
+        depends = item.get("depends_on") or []
+        if not isinstance(depends, list) or not all(isinstance(d, str) for d in depends):
+            raise PlanError(f"task {key} depends_on must be a list of keys")
         check = item.get("check")
-        tasks.append(TaskSpec(key, title[:200], brief, depends, str(check) if check else None))
+        if check is not None and (not isinstance(check, str) or len(check) > MAX_CHECK_CHARS):
+            raise PlanError(
+                f"task {key} check must be a command of at most {MAX_CHECK_CHARS} chars"
+            )
+        tasks.append(TaskSpec(key, title, brief.strip(), tuple(depends), check or None))
     keys = [t.key for t in tasks]
     if len(set(keys)) != len(keys) or set(keys) & set(existing):
         raise PlanError("task keys must be unique within the run")
