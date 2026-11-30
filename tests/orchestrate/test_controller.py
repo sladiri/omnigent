@@ -41,7 +41,7 @@ class FakeSessions:
     def agent_id(self, name):
         return "agent-1"
 
-    def create(self, *, agent_id, host_id, workspace, title, labels):
+    def create(self, *, agent_id, host_id, workspace, title, labels, managed=False):
         session_id = f"s{len(self.sessions) + 1}"
         siblings = [
             s for s in self.sessions.values() if s["labels"]["orch.key"] == labels["orch.key"]
@@ -57,6 +57,8 @@ class FakeSessions:
             "items": [],
             "seen": set(),
             "path": Path(workspace),
+            "workspace": workspace,
+            "managed": managed,
             "messages": [],
         }
         return session_id
@@ -133,7 +135,7 @@ def br_json(repository, *args):
     )
 
 
-def make_controller(repository, behaviors, tasks=(), **limits):
+def make_controller(repository, behaviors, tasks=(), remote=None, **limits):
     plan = RunPlan(
         "r1",
         "Ship the feature",
@@ -143,6 +145,7 @@ def make_controller(repository, behaviors, tasks=(), **limits):
         "h1",
         tasks=tuple(tasks),
         limits=Limits(**{"max_concurrency": 2, **limits}),
+        remote=remote,
     )
     sessions = FakeSessions(behaviors)
     clock = itertools.count(1_000, 30)  # every reading is past the turn grace period
@@ -605,3 +608,53 @@ def test_a_threshold_below_the_starting_context_does_not_loop(tracked_repository
     first = sessions.sessions["s1"]["labels"]
     assert first["orch.ctx_base"] == "26000"
     assert first["orch.rotation_at"] == "40000", "rotated only after the context grew"
+
+
+def test_managed_workers_receive_and_return_work_through_the_remote(tracked_repository, tmp_path):
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+
+    def vm_worker(session, text):  # what a sandbox VM does: clone the branch, work, push back
+        url, branch = session["workspace"].split("#")
+        key, number = session["labels"]["orch.key"], session["labels"]["orch.attempt"]
+        assert session["managed"] and f"git push origin HEAD:{branch}" in text
+        clone = tmp_path / f"vm-{key}-{number}"
+        subprocess.run(["git", "clone", "-q", "--branch", branch, url, str(clone)], check=True)
+        if key == "b":
+            assert (clone / "a.txt").exists(), "the predecessor's work reached the dependent task"
+        (clone / f"{key}.txt").write_text(key)
+        (clone / ".orch").mkdir(exist_ok=True)
+        (clone / handoff_file(key)).write_text(json.dumps({"status": "done", "summary": key}))
+        for args in (
+            ["add", "-A"],
+            [
+                "-c",
+                "user.name=vm",
+                "-c",
+                "user.email=vm@x",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                key,
+            ],
+            ["push", "-q", "origin", f"HEAD:{branch}"],
+        ):
+            subprocess.run(["git", "-C", str(clone), *args], check=True)
+
+    tasks = [
+        TaskSpec("a", "A", "Write a.txt"),
+        TaskSpec("b", "B", "Write b.txt", ("a",), check="test -f a.txt && test -f b.txt"),
+    ]
+    controller, sessions = make_controller(
+        tracked_repository, {"a": vm_worker, "b": vm_worker}, tasks, remote=str(remote)
+    )
+    assert drive(controller) == "completed"
+    assert all(s["managed"] for s in sessions.sessions.values())
+    shown = subprocess.run(
+        ["git", "--git-dir", str(remote), "show", "orch/r1/b:.orch/b.json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert json.loads(shown)["status"] == "done"

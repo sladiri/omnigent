@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -186,3 +188,51 @@ def run_check(path: Path, command: str) -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, f"check timed out after {CHECK_TIMEOUT_S}s"
     return completed.returncode == 0, (completed.stdout + completed.stderr)[-1500:]
+
+
+# ---- remote task branches (managed placement) ---------------------------------------------------
+
+_ASKPASS = """#!/bin/sh
+case "$1" in Username*) echo x-access-token ;; *) printf '%s\\n' "$ORCH_GIT_TOKEN" ;; esac
+"""
+
+
+def _remote_git(path: Path, *args: str) -> subprocess.CompletedProcess:
+    """Git against the run's remote; an HTTPS token comes from ORCH_GIT_TOKEN, never from argv."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    with tempfile.TemporaryDirectory(prefix="orch-askpass-") as tmp:
+        if os.environ.get("ORCH_GIT_TOKEN"):
+            helper = Path(tmp) / "askpass"
+            helper.write_text(_ASKPASS)
+            helper.chmod(0o700)
+            env["GIT_ASKPASS"] = str(helper)
+        return subprocess.run(
+            ["git", "-C", str(path), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
+        )
+
+
+def pull_remote_branch(path: Path, remote: str, branch: str) -> bool:
+    """Fast-forward the task worktree to the remote branch; ``False`` when it is not there yet."""
+    fetched = _remote_git(path, "fetch", "--quiet", remote, f"refs/heads/{branch}")
+    if fetched.returncode:
+        if "couldn't find remote ref" in fetched.stderr.lower():
+            return False
+        raise WorkspaceError(f"fetching {branch}: {fetched.stderr.strip()[:300]}")
+    merged = _remote_git(path, "merge", "--ff-only", "--quiet", "FETCH_HEAD")
+    if merged.returncode:
+        raise WorkspaceError(
+            f"remote {branch} diverged from the controller's copy: {merged.stderr[:300]}"
+        )
+    return True
+
+
+def push_remote_branch(path: Path, remote: str, branch: str) -> None:
+    """Publish the prepared task branch so a managed worker can clone it."""
+    pushed = _remote_git(path, "push", "--quiet", remote, f"HEAD:refs/heads/{branch}")
+    if pushed.returncode:
+        raise WorkspaceError(f"pushing {branch}: {pushed.stderr.strip()[:300]}")
