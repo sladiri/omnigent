@@ -206,6 +206,8 @@ def _remote_git(path: Path, *args: str) -> subprocess.CompletedProcess:
             helper.write_text(_ASKPASS)
             helper.chmod(0o700)
             env["GIT_ASKPASS"] = str(helper)
+            # User URL rewrites (e.g. https -> ssh) and credential helpers would bypass the token.
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         return subprocess.run(
             ["git", "-C", str(path), *args],
             env=env,
