@@ -727,6 +727,12 @@ async def test_worker_enforces_identity_paths_publication_and_review_read_only(
     assert (
         await worker_call("apply_patch", {"command": _patch("/tmp/candidate/file")}, reviewer.id)
     ).action == PolicyAction.DENY
+    heredoc = f"apply_patch <<'EOF'\n{_patch('/tmp/candidate/file')}EOF"
+    assert (
+        await worker_call(
+            "exec_command", {"cmd": heredoc, "workdir": "/tmp/candidate"}, reviewer.id
+        )
+    ).action == PolicyAction.DENY
 
 
 def _patch(*headers: str) -> str:
@@ -757,6 +763,10 @@ async def test_worker_native_edits_stay_in_candidate(coding, monkeypatch):
         return verdict.action
 
     inside = "*** Begin Patch\n*** Add File: /tmp/candidate/new.py\n+x\n*** End Patch\n"
+    lead_tab = (
+        "*** Begin Patch\n*** Add File: /tmp/candidate/ok\n+x\n"
+        "\t*** Update File: /home/user/.bashrc\n@@\n-a\n+b\n*** End Patch\n"
+    )
     move_out = (
         "*** Begin Patch\n*** Update File: /tmp/candidate/a.py\n"
         "*** Move to: /tmp/other/a.py\n@@\n-x\n+y\n*** End Patch\n"
@@ -772,6 +782,24 @@ async def test_worker_native_edits_stay_in_candidate(coding, monkeypatch):
         ("apply_patch", {"command": _patch("relative.py")}, PolicyAction.DENY),
         ("apply_patch", {"command": move_out}, PolicyAction.DENY),
         ("apply_patch", {"command": "rm -rf /tmp/candidate"}, PolicyAction.DENY),
+        ("apply_patch", {"command": lead_tab}, PolicyAction.DENY),
+        ("apply_patch", {"command": lead_tab.replace("\t", "   ")}, PolicyAction.DENY),
+        ("apply_patch", {"command": inside, "input": _patch("/etc/evil")}, PolicyAction.DENY),
+        (
+            "apply_patch",
+            {"changes": [{"path": "/tmp/candidate/ok"}], "input": _patch("/etc/evil")},
+            PolicyAction.DENY,
+        ),
+        (
+            "exec_command",
+            {"cmd": f"apply_patch <<'EOF'\n{_patch('/etc/evil')}EOF", "workdir": "/tmp/candidate"},
+            PolicyAction.DENY,
+        ),
+        (
+            "exec_command",
+            {"cmd": f"apply_patch <<'EOF'\n{inside}EOF", "workdir": "/tmp/candidate"},
+            PolicyAction.ALLOW,
+        ),
         (
             "apply_patch",
             {

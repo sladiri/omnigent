@@ -607,27 +607,44 @@ def _worker_git_mutation(command: str, depth: int = 0) -> bool:
 
 
 _PATCH_HEADER = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$")
+# A header-like line the strict regex missed; Codex may still apply it.
+_PATCH_HEADER_LIKE = re.compile(r"\*\*\*\s*(?:Add|Update|Delete|Move)\b", re.IGNORECASE)
 _READ_COMMANDS = {"cat", "head", "tail", "wc", "ls", "sed"}
+# ponytail: per-command option allowlist; options that take a file (wc --files0-from=) stay denied.
+_READ_OPTIONS = {
+    "cat": re.compile(r"-[nbsAETv]+"),
+    "head": re.compile(r"-[nc]\d*|-\d+"),
+    "tail": re.compile(r"-[nc]\+?\d*|-\d+"),
+    "wc": re.compile(r"-[lwcmL]+"),
+    "ls": re.compile(r"-[laAhR1tSrdF]+"),
+}
 
 
 def _patch_paths(args: Json) -> list[str] | None:
-    """Return every apply_patch target, or None when the patch cannot be parsed."""
+    """Return every apply_patch target, or None when any field cannot be parsed."""
+    paths: list[str] = []
     changes = args.get("changes")
-    if isinstance(changes, list):
-        paths: list[str] = []
+    if changes is not None:
+        if not isinstance(changes, list):
+            return None
         for change in changes:
             if not isinstance(change, dict):
                 return None
             kind = change.get("kind")
             moved = kind.get("move_path", kind.get("movePath")) if isinstance(kind, dict) else None
             paths += [p for p in (change.get("path"), moved) if isinstance(p, str) and p]
-        return paths or None
-    text = next(
-        (v for v in (args.get(k) for k in ("command", "patch", "input")) if isinstance(v, str)), ""
-    )
-    if "*** Begin Patch" not in text:
-        return None
-    paths = [m.group(1).strip() for line in text.splitlines() if (m := _PATCH_HEADER.match(line))]
+    for key in ("command", "patch", "input"):
+        text = args.get(key)
+        if text is None:
+            continue
+        if not isinstance(text, str) or "*** Begin Patch" not in text:
+            return None
+        for line in text.splitlines():
+            # Codex trims hunk-header lines, so leading whitespace still names a file.
+            if m := _PATCH_HEADER.match(line.strip()):
+                paths.append(m.group(1).strip())
+            elif _PATCH_HEADER_LIKE.match(line.strip()):
+                return None
     return paths or None
 
 
@@ -652,7 +669,20 @@ def _read_command_paths(command: str, workspaces: list[Path]) -> list[str] | Non
         if args[:1] != ["-n"] or len(args) < 3 or not re.fullmatch(r"\d+(,\d+)?p", args[1]):
             return None
         return args[2:]
-    return [arg for arg in args if not arg.startswith("-") and not arg.isdigit()]
+    paths: list[str] = []
+    count_next = False
+    for arg in args:
+        if count_next:
+            if not arg.lstrip("+").isdigit():
+                return None
+            count_next = False
+        elif arg.startswith("-"):
+            if not _READ_OPTIONS[tokens[0]].fullmatch(arg):
+                return None
+            count_next = arg in {"-n", "-c"} and tokens[0] in {"head", "tail"}
+        else:
+            paths.append(arg)
+    return None if count_next else paths
 
 
 def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyResponse:
@@ -758,7 +788,15 @@ def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyR
             or (".." in Path(pattern).parts)
         ):
             return _deny(f"{target} needs an absolute candidate path and a relative pattern")
-    patch_paths = _patch_paths(args) if target == "apply_patch" else []
+    # Codex can also run apply_patch as a shell command with a heredoc patch.
+    shell_patch = shell and bool(
+        "*** Begin Patch" in command or re.search(r"(?:^|[;&|(])\s*apply_patch\b", command)
+    )
+    patch_paths = (
+        _patch_paths({"command": command} if shell_patch else args)
+        if target == "apply_patch" or shell_patch
+        else []
+    )
     if patch_paths is None:
         return _deny("apply_patch must be a patch with Add/Update/Delete File headers")
     skill_roots = [Path.home() / parent / "skills" for parent in (".agents", ".codex", ".claude")]
@@ -802,12 +840,14 @@ def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyR
                     "Worker paths must stay in the candidate, installed skill files, "
                     "or approved read-only evidence files"
                 )
-    if target in _WRITE_TARGETS:
+    if target in _WRITE_TARGETS or shell_patch:
         if stage.split("/")[-1] in _REVIEW:
             return _deny("Reviews and rechecks cannot edit files")
         paths = [args.get(key) for key in ("path", "file_path", "notebook_path")]
-        if target != "apply_patch" and not any(
-            isinstance(path, str) and Path(path).is_absolute() for path in paths
+        if (
+            target != "apply_patch"
+            and not shell_patch
+            and not any(isinstance(path, str) and Path(path).is_absolute() for path in paths)
         ):
             return _deny("File edits need an absolute candidate path")
     if target == "apply_patch":

@@ -237,6 +237,21 @@ async def test_exploration_is_read_only_and_bound_to_repository(coding, monkeypa
         ("Bash", {"command": f"cd /tmp/repository && sed 'w /tmp/x' {skill}"}, PolicyAction.DENY),
         ("Bash", {"command": "cd /tmp/repository && cat README.md"}, PolicyAction.DENY),
         (
+            "Bash",
+            {"command": "cd /tmp/repository && head -n 5 /tmp/repository/a.py"},
+            PolicyAction.ALLOW,
+        ),
+        (
+            "Bash",
+            {"command": "cd /tmp/repository && wc --files0-from=/etc/passwd"},
+            PolicyAction.DENY,
+        ),
+        (
+            "exec_command",
+            {"cmd": "wc --files0-from=/etc/hostname", "workdir": "/tmp/repository"},
+            PolicyAction.DENY,
+        ),
+        (
             "apply_patch",
             {"command": "*** Begin Patch\n*** Add File: /tmp/repository/x\n+x\n*** End Patch"},
             PolicyAction.DENY,

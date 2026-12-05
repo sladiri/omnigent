@@ -484,18 +484,19 @@ not get `sys_os_*`. The controller checks every file path before the tool runs:
 | `codex-native` | `apply_patch` | Shell after the brief's `cd` prefix |
 | `claude-native` | `Write`, `Edit` | `Read`, `Glob`, `Grep`, shell |
 
-The controller parses each `apply_patch` and allows it only when every
-Add, Update, Delete, and Move-to path is absolute and inside the stage's
-candidate worktrees. `Write` and `Edit` follow the same rule. `Glob` and `Grep`
+The controller parses each `apply_patch`, including one run from the shell, and
+allows it only when every Add, Update, Delete, and Move-to path is absolute and
+inside the stage's candidate worktrees. `Write` and `Edit` follow the same rule. `Glob` and `Grep`
 need an absolute `path` and a relative pattern. Reviews and rechecks cannot edit.
 Exploration and comparison allow the exact brief commands plus plain `cat`,
 `head`, `tail`, `wc`, `ls`, and `sed -n 'N,Mp'` reads of absolute candidate,
-skill, or evidence paths. Both bundles set `tool_groups.journal: false`, so
+skill, or evidence paths, with only simple count and listing options. Both bundles set `tool_groups.journal: false`, so
 Omnigent's built-in journal and workflow tools do not reach them.
 
 Workers run as the local user with `os_env.sandbox.type: none`. Policy guards
 constrain declared paths, deny reviewer write tools, and reject publication commands. They are workflow controls, not a security sandbox
-for arbitrary shell code. Use a trusted local repository and runner.
+for arbitrary shell code: in implement, fix, and review stages a shell command
+can still write outside the candidate. Use a trusted local repository and runner.
 
 This controller targets one local server and its runner. It does not provide a
 multi-server distributed lock. The quality of proposed designs, recommendations,
