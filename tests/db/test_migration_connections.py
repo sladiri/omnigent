@@ -48,6 +48,8 @@ def test_single_alembic_head() -> None:
         "zd4e5f6a7b8c",
         "ze5f6a7b8c9d",
         "d0a1f879a01d",
+        "zf6a7b8c9d0e",
+        "2f989bb985f7",
     ],
 )
 def test_combined_upgrade_preserves_scheduled_tasks(tmp_path: Path, previous_head: str) -> None:

@@ -44,3 +44,21 @@ def scratch_migration_engine(
                         conn.execute(sa.text(f"DROP DATABASE {quoted}"))
             finally:
                 admin.dispose()
+
+
+# Local revisions form a branch merged into upstream history. Downgrading an
+# upstream revision leaves this head stamped beside it.
+LOCAL_BRANCH_HEAD = "zf6a7b8c9d0e"
+UPSTREAM_VERSION_ROWS = f"version_num != '{LOCAL_BRANCH_HEAD}'"
+UPSTREAM_VERSION_QUERY = f"SELECT version_num FROM alembic_version WHERE {UPSTREAM_VERSION_ROWS}"
+
+
+def upstream_db_revision(engine: Engine) -> str | tuple[str, ...] | None:
+    """Return the stamped revision without the local branch head."""
+    from omnigent.db.utils import _get_current_db_revision
+
+    revision = _get_current_db_revision(engine)
+    if not isinstance(revision, tuple):
+        return revision
+    rest = tuple(head for head in revision if head != LOCAL_BRANCH_HEAD)
+    return rest[0] if len(rest) == 1 else rest

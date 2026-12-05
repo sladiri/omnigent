@@ -14,7 +14,8 @@ from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import SqlProjectTicketSession
-from omnigent.db.utils import _get_current_db_revision
+from tests._helpers.migrations import UPSTREAM_VERSION_ROWS
+from tests._helpers.migrations import upstream_db_revision as _get_current_db_revision
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 
@@ -74,7 +75,10 @@ def test_postgres_rebuilds_an_invalid_oldest_index(
             {"name": index_name},
         )
         connection.execute(
-            sa.text("UPDATE alembic_version SET version_num = :revision"), {"revision": previous}
+            sa.text(
+                f"UPDATE alembic_version SET version_num = :revision WHERE {UPSTREAM_VERSION_ROWS}"
+            ),
+            {"revision": previous},
         )
     _migrate(db_uri, engine, command.upgrade, revision)
     indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(docs.name)}

@@ -25,6 +25,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import _build_alembic_config, _run_migrations
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from tests._helpers.migrations import UPSTREAM_VERSION_QUERY
 
 _PREVIOUS = "e65ac7910b42"
 _REVISION = "7a1d9c4e82b6"
@@ -144,10 +145,7 @@ def _assert_schema(engine: sa.Engine) -> None:
         assert indexes[name]["column_names"] == expected
         assert not indexes[name]["unique"]
     with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _REVISION
-        )
+        assert conn.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalar_one() == _REVISION
 
 
 def _checks_and_indexes(engine: sa.Engine) -> dict[str, Any]:
@@ -283,10 +281,7 @@ def test_upgrade_retries_after_each_step(
             assert columns & set(_COLUMNS) == set(_COLUMNS[:step])
             assert indexes & set(_INDEXES) == set(list(_INDEXES)[: max(0, step - 3)])
             with engine.connect() as conn:
-                assert (
-                    conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-                    == _PREVIOUS
-                )
+                assert conn.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalar_one() == _PREVIOUS
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
 
@@ -343,10 +338,7 @@ def test_downgrade_retries_after_lost_stamp(
     assert _ticket_schema_and_rows(engine) == upgraded
     _migrate(engine, "downgrade", _PREVIOUS)
     with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _PREVIOUS
-        )
+        assert conn.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalar_one() == _PREVIOUS
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with workspace_scope(0):
@@ -362,10 +354,7 @@ def test_downgrade_in_caller_owned_transaction(postgres_revision_engine: sa.Engi
         config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
         config.attributes["connection"] = conn
         command.downgrade(config, _PREVIOUS)
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _PREVIOUS
-        )
+        assert conn.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalar_one() == _PREVIOUS
         conn.rollback()
     _assert_schema(engine)
 
@@ -569,10 +558,7 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
         assert _ticket_schema_and_rows(engine) == upgraded
         with engine.connect() as conn:
             expected = _PREVIOUS if event == "after_cursor_execute" else _REVISION
-            assert (
-                conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-                == expected
-            )
+            assert conn.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalar_one() == expected
         _run_migrations(engine, engine.url.render_as_string(hide_password=False))
         assert _ticket_schema_and_rows(engine) == upgraded
         _migrate(engine, "downgrade", _PREVIOUS)
@@ -587,9 +573,6 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _PREVIOUS
-        )
+        assert conn.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalar_one() == _PREVIOUS
     _migrate(engine, "upgrade", _REVISION)
     assert _ticket_schema_and_rows(engine) == upgraded
