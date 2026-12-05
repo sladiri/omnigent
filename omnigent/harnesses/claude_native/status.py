@@ -48,6 +48,21 @@ def normalize_status_payload(payload: dict[str, object]) -> dict[str, object] | 
     used_pct = context.get("used_percentage")
     if isinstance(used_pct, (int, float)):
         record["used_percentage"] = used_pct
+        # A lowered auto-compact window (Claude Code's "smaller window" choice)
+        # keeps ``context_window_size`` at the model's 1M but measures
+        # ``used_percentage`` against the lower limit. When the size can't
+        # explain the rounded percentage, use the limit the percentage implies.
+        # ponytail: whole percentages make this limit coarse at low fill (6k
+        # tokens at 2% reads as 300k); the meter's share still matches Claude
+        # Code. Use an explicit limit field if Claude Code adds one.
+        counts = usage if isinstance(usage, dict) else {}
+        tokens = sum(
+            n
+            for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            if isinstance(n := counts.get(key), int)
+        )
+        if used_pct > 0 and tokens > 0 and used_pct - tokens * 100 / size > 1:
+            record["context_window_size"] = round(tokens * 100 / used_pct)
     # Claude Code's statusLine stdin carries a top-level ``cost`` block with
     # its own cumulative session billing; the forwarder reports it because
     # claude-native produces no ``response.completed`` cost events.

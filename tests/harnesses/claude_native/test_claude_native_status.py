@@ -59,7 +59,7 @@ def test_status_wrapper_writes_context_json(
                 "current_usage": {
                     "input_tokens": 6,
                     "cache_creation_input_tokens": 100,
-                    "cache_read_input_tokens": 200,
+                    "cache_read_input_tokens": 309_894,
                     "output_tokens": 50,
                 },
                 "used_percentage": 31,
@@ -197,7 +197,7 @@ def test_normalize_status_payload_extracts_record() -> None:
         {
             "context_window": {
                 "context_window_size": 200_000,
-                "current_usage": {"input_tokens": 5},
+                "current_usage": {"input_tokens": 5_000},
                 "used_percentage": 2.5,
             },
             "cost": {"total_cost_usd": 0.42},
@@ -206,7 +206,7 @@ def test_normalize_status_payload_extracts_record() -> None:
     )
     assert record == {
         "context_window_size": 200_000,
-        "current_usage": {"input_tokens": 5},
+        "current_usage": {"input_tokens": 5_000},
         "used_percentage": 2.5,
         "total_cost_usd": 0.42,
         "model": "claude-opus-4-8",
@@ -229,6 +229,29 @@ def test_normalize_status_payload_keeps_a_short_claude_code_version(
     )
     assert record is not None
     assert record.get("claude_code_version") == (version if kept else None)
+
+
+def test_normalize_status_payload_uses_lowered_auto_compact_window() -> None:
+    """A lowered auto-compact window shows only in ``used_percentage``; the record uses it."""
+    from omnigent.harnesses.claude_native.status import normalize_status_payload
+
+    # Claude Code 2.1.337 with the smaller window chosen: the size stays 1M,
+    # but 191_808 tokens count as 48% used.
+    record = normalize_status_payload(
+        {
+            "context_window": {
+                "context_window_size": 1_000_000,
+                "current_usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 806,
+                    "cache_read_input_tokens": 191_000,
+                },
+                "used_percentage": 48,
+            }
+        }
+    )
+    assert record is not None
+    assert record["context_window_size"] == 399_600
 
 
 def test_sync_raw_status_context_normalizes_and_retries(tmp_path: Path) -> None:
