@@ -2530,7 +2530,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
       it.each(["claude-native", "codex-native", "pi-native"])(
         "keeps cached %s choices interactive until the host catalog loads",
         (harness) => {
-          mockAgents([{ ...DEFAULT_LANDING_AGENTS[0], name: harness, harness }]);
+          mockAgents([{ ...DEFAULT_LANDING_AGENTS[0], name: `${harness}-ui`, harness }]);
           localStorage.setItem(
             HARNESS_OPTIONS_KEY,
             JSON.stringify({ [harness]: { model: "cached-model" } }),
@@ -2601,7 +2601,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
     it.each(["claude-native", "codex-native", "pi-native"])(
       "preserves %s's model summary through a reload",
       (harness) => {
-        mockAgents([{ ...DEFAULT_LANDING_AGENTS[0], name: harness, harness }]);
+        mockAgents([{ ...DEFAULT_LANDING_AGENTS[0], name: `${harness}-ui`, harness }]);
         localStorage.setItem(
           HARNESS_OPTIONS_KEY,
           JSON.stringify({ [harness]: { model: "saved-model" } }),
@@ -7149,7 +7149,17 @@ describe("NewChatLandingScreen", () => {
       testAgent("custom", "my-bot", { display_name: "My Bot", harness: "codex-native" }),
     ]);
     renderLanding({ harness_install_enabled: true });
-    breakSelectedHarness("custom", "codex-native", "needs-auth");
+    // A custom agent on a native CLI lists under the custom agents, not Harnesses.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-custom"));
+    closeMenu();
+    mockHosts([
+      { ...host("online"), configured_harnesses: { "codex-native": "needs-auth" } } as Host,
+    ]);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Harness readiness changed" },
+    });
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-setup"));
     expect(fixDialogProps?.harnessLabel).toBe("Codex");
   });
