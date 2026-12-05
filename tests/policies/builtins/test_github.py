@@ -400,7 +400,8 @@ def test_shell_tool_defaults_match_sibling_policies() -> None:
     six, working_dir two, github one. Fails if any of them is narrowed again.
     """
     assert _github_default_shell_tools is SHELL_TOOLS
-    assert _working_dir_default_shell_tools is SHELL_TOOLS
+    # working_dir also gates Codex's exec_command / shell_command.
+    assert _working_dir_default_shell_tools >= SHELL_TOOLS
     assert _orchestration_shell_tools is SHELL_TOOLS
 
 

@@ -903,7 +903,7 @@ def test_remote_headers_renew_an_expired_login(token_dir, monkeypatch) -> None:
     monkeypatch.setattr(
         httpx,
         "post",
-        lambda url, *, data=None, timeout=None: httpx.Response(
+        lambda url, *, data=None, headers=None, timeout=None: httpx.Response(
             200,
             json={"access_token": "fresh", "refresh_token": "refresh-2", "expires_in": 3600},
         ),

@@ -91,6 +91,8 @@ def _spec(*policies: FunctionPolicySpec) -> AgentSpec:
 
 @asynccontextmanager
 async def _create_session(spec: AgentSpec):
+    # Earlier stream turns on this id create an inbox; start without one.
+    runner_app_module._session_inboxes_ref.pop(_SESSION_ID, None)
     pm = Mock(spec=HarnessProcessManager)
     app = create_runner_app(
         process_manager=pm,
