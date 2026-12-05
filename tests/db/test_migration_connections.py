@@ -40,7 +40,17 @@ def test_single_alembic_head() -> None:
 
 @pytest.mark.parametrize(
     "previous_head",
-    ["ga1b2c3d4e5f", "zb2c3d4e5f6a", "zc3d4e5f6a7b", "ge1b2c3d4e5f", "zd4e5f6a7b8c"],
+    [
+        "ga1b2c3d4e5f",
+        "zb2c3d4e5f6a",
+        "zc3d4e5f6a7b",
+        "ge1b2c3d4e5f",
+        "zd4e5f6a7b8c",
+        "ze5f6a7b8c9d",
+        "d0a1f879a01d",
+        "zf6a7b8c9d0e",
+        "2f989bb985f7",
+    ],
 )
 def test_combined_upgrade_preserves_scheduled_tasks(tmp_path: Path, previous_head: str) -> None:
     uri = f"sqlite:///{tmp_path / 'upgrade.db'}"

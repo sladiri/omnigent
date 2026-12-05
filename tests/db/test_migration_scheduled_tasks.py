@@ -127,7 +127,8 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["notifications"]["nullable"] is False
     for name in ("max_retries", "overlap_mode"):
         assert columns[name]["nullable"] is False
-    cols = set(columns)
+    # Historical hook-review state exists only in migrated databases.
+    cols = set(columns) - {"requires_hook_review"}
     assert cols == {
         "workspace_id",
         "id",
@@ -150,7 +151,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "state",
         "last_run_at",
         "last_run_conversation_id",
-        "requires_hook_review",
         "created_at",
         "updated_at",
         "next_run_at",

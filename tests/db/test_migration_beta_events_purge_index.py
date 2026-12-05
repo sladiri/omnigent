@@ -14,10 +14,9 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
-from omnigent.db.utils import (
-    _get_current_db_revision,
-    get_or_create_engine,
-)
+from omnigent.db.utils import get_or_create_engine
+from tests._helpers.migrations import UPSTREAM_VERSION_ROWS
+from tests._helpers.migrations import upstream_db_revision as _get_current_db_revision
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "b6331f2646e7"
@@ -312,7 +311,10 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
             {"name": f"public.{index}"},
         )
         connection.execute(
-            sa.text("UPDATE alembic_version SET version_num = :revision"), {"revision": previous}
+            sa.text(
+                f"UPDATE alembic_version SET version_num = :revision WHERE {UPSTREAM_VERSION_ROWS}"
+            ),
+            {"revision": previous},
         )
     shadow_engine = sa.create_engine(
         engine.url, connect_args={"options": "-csearch_path=migration_shadow,public"}

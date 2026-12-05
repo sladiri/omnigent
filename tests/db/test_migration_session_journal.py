@@ -15,6 +15,7 @@ from sqlalchemy.dialects import mysql
 
 from omnigent.db.db_models import SqlSessionJournalEntry, SqlSessionJournalHead, SqlWorkflow
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+from tests._helpers.migrations import UPSTREAM_VERSION_QUERY
 
 _ENTRIES = "session_journal_entries"
 _HEADS = "session_journal_heads"
@@ -133,8 +134,8 @@ def test_upgrade_matches_models_and_downgrade_drops_tables(tmp_path: Path) -> No
     assert {"inbox_items", "scheduled_task_shares"} <= tables
     assert "kind" in {column["name"] for column in rolled_back.get_columns("scheduled_tasks")}
     with engine.connect() as connection:
-        assert connection.execute(
-            sa.text("SELECT version_num FROM alembic_version")
-        ).scalars().all() == ["27d16059fab9"]
+        assert connection.execute(sa.text(UPSTREAM_VERSION_QUERY)).scalars().all() == [
+            "27d16059fab9"
+        ]
     engine.dispose()
     clear_engine_cache()
