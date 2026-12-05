@@ -33,13 +33,7 @@ import {
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import {
-  BotIcon,
-  FileTextIcon,
-  Loader2Icon,
-  TextQuoteIcon,
-  XIcon,
-} from "lucide-react";
+import { BotIcon, FileTextIcon, Loader2Icon, TextQuoteIcon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   composerSendShortcutKeys,
