@@ -706,7 +706,8 @@ async def test_worker_enforces_identity_paths_publication_and_review_read_only(
     )
     brief = (await engine.evaluate(output("workflow_stage", "stub"))).data
     assert "`cd /tmp/candidate &&`" in brief
-    assert "sys_os_write or sys_os_edit" in brief
+    assert "Codex uses apply_patch, Claude uses Write or Edit" in brief
+    assert "sys_os_" not in brief
     await coding.evaluate(_completion(dispatch["title"], child_id=child.id))
     await snapshot(coding)
     await snapshot(coding)
@@ -723,6 +724,73 @@ async def test_worker_enforces_identity_paths_publication_and_review_read_only(
     assert (
         await worker_call("sys_os_read", {"path": "/tmp/candidate/file"})
     ).action == PolicyAction.DENY
+    assert (
+        await worker_call("apply_patch", {"command": _patch("/tmp/candidate/file")}, reviewer.id)
+    ).action == PolicyAction.DENY
+
+
+def _patch(*headers: str) -> str:
+    body = "\n".join(f"*** Update File: {path}\n@@\n-old\n+new" for path in headers)
+    return f"*** Begin Patch\n{body}\n*** End Patch\n"
+
+
+@pytest.mark.asyncio
+async def test_worker_native_edits_stay_in_candidate(coding, monkeypatch):
+    monkeypatch.setattr("omnigent.runtime.get_conversation_store", lambda: coding.store)
+    await begin(coding)
+    dispatch = await coding.dispatch()
+    child = coding.store.create_conversation(
+        title="worker:" + dispatch["title"], parent_conversation_id=coding.session_id
+    )
+    engine = build_policy_engine(
+        spec=coding.spec, conversation_id=child.id, conversation_store=coding.store
+    )
+
+    async def action(tool, arguments):
+        verdict = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                tool_name=tool,
+                content={"name": tool, "arguments": arguments},
+            )
+        )
+        return verdict.action
+
+    inside = "*** Begin Patch\n*** Add File: /tmp/candidate/new.py\n+x\n*** End Patch\n"
+    move_out = (
+        "*** Begin Patch\n*** Update File: /tmp/candidate/a.py\n"
+        "*** Move to: /tmp/other/a.py\n@@\n-x\n+y\n*** End Patch\n"
+    )
+    for tool, arguments, expected in (
+        ("apply_patch", {"command": inside}, PolicyAction.ALLOW),
+        (
+            "apply_patch",
+            {"command": _patch("/tmp/candidate/a.py", "/tmp/c2/b")},
+            PolicyAction.DENY,
+        ),
+        ("apply_patch", {"command": _patch("/tmp/candidate/../other/a.py")}, PolicyAction.DENY),
+        ("apply_patch", {"command": _patch("relative.py")}, PolicyAction.DENY),
+        ("apply_patch", {"command": move_out}, PolicyAction.DENY),
+        ("apply_patch", {"command": "rm -rf /tmp/candidate"}, PolicyAction.DENY),
+        (
+            "apply_patch",
+            {
+                "changes": [
+                    {"path": "/tmp/candidate/a.py", "kind": {"type": "update", "move_path": "/x"}}
+                ]
+            },
+            PolicyAction.DENY,
+        ),
+        ("Write", {"file_path": "/tmp/candidate/new.py", "content": "x"}, PolicyAction.ALLOW),
+        ("Write", {"file_path": "/tmp/other/new.py", "content": "x"}, PolicyAction.DENY),
+        ("Edit", {"file_path": "/tmp/other/a.py"}, PolicyAction.DENY),
+        ("Read", {"file_path": "/tmp/other/a.py"}, PolicyAction.DENY),
+        ("Grep", {"pattern": "x", "path": "/tmp/candidate"}, PolicyAction.ALLOW),
+        ("Grep", {"pattern": "x"}, PolicyAction.DENY),
+        ("Glob", {"pattern": "/etc/*", "path": "/tmp/candidate"}, PolicyAction.DENY),
+        ("Glob", {"pattern": "../*", "path": "/tmp/candidate"}, PolicyAction.DENY),
+    ):
+        assert await action(tool, arguments) == expected, (tool, arguments)
 
 
 @pytest.mark.asyncio

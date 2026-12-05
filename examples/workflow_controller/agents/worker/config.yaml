@@ -6,12 +6,14 @@ executor:
   config:
     harness: codex-native
     allowed_harnesses: [codex-native, claude-native]
+tool_groups:
+  journal: false
 os_env:
   type: caller_process
   cwd: .
   sandbox:
     type: none
-    # Exact skill directories only; add new installations here and reinstall the bundle.
+    # Gates only Omnigent sys_os_read; native workers read skills through the controller gate.
     read_paths:
       - ~/.agents/skills/adhd
       - ~/.agents/skills/ask-matt
@@ -104,8 +106,8 @@ prompt: |
   git worktree list --porcelain before edits or checks. Read repository instructions
   and preserve unrelated changes.
   Start shell commands with the exact cd prefix in the brief; native tool hooks
-  do not preserve workdir. For file changes, use sys_os_write or sys_os_edit with
-  absolute candidate paths. Native apply_patch is not supported by the controller.
+  do not preserve workdir. Edit files with absolute candidate paths only: Codex
+  uses apply_patch, Claude uses Write or Edit. Give Glob and Grep an absolute path.
   Implementation and fix stages may create a new sibling worktree of the assigned
   repository when the task needs it. Use ordinary git worktree add from the candidate
   workdir. Do not force, replace, move, or remove worktrees. Creation does not change
@@ -143,8 +145,9 @@ prompt: |
   A uses installed ponytail and ponytail-review skills. B uses the installed
   code-review skill with independent Standards and Spec subreviews. Adapt HEAD-only
   instructions to the complete working-tree change; never commit to obtain a diff.
-  Use sys_os_read with the absolute installed path for skills and their references.
-  Access is limited to the explicit skill directories in this worker bundle.
+  Read skills and their references by absolute installed path: Claude uses Read,
+  Codex uses a plain cat or sed -n 'N,Mp' command after the brief's cd prefix.
+  Access is limited to installed skill directories; skill files stay read-only.
   Load each named skill from its installed location. If a required skill or review
   capability is missing, return BLOCKED; never silently replace or skip it.
 

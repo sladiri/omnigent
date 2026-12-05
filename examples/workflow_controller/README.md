@@ -268,11 +268,13 @@ installed `code-review` skill. The worker's
 `agents/worker/config.yaml` lists each allowed global skill directory under
 `os_env.sandbox.read_paths`. It includes the current installations under
 `~/.agents/skills`, `~/.codex/skills` and `~/.claude/skills`, including individual
-Codex system skills. Read a skill and its references with `sys_os_read` using
-their absolute paths. Symlink targets are supported; paths escaping a granted
-skill and writes to skills remain blocked by the file tools.
-New installations are not added automatically. Add the exact skill directory
-to this list and reinstall the controller bundle before retrying the stage.
+Codex system skills. Claude workers read a skill and its references with `Read`
+using absolute paths. Codex workers use a plain `cat` or `sed -n 'N,Mp'`
+command after the brief's `cd` prefix. The controller allows reads of entries
+installed under `~/.agents/skills`, `~/.codex/skills` (including `.system`) and
+`~/.claude/skills`. Symlink targets are supported; paths escaping an installed
+skill and writes to skills are denied. The `read_paths` list applies only to
+Omnigent `sys_os_read`, which native workers do not get.
 Reading a skill does not authorize its actions or bypass workflow gates.
 The Standards and Spec subreviews must remain independent. The controller
 dispatches each pair in parallel to separate fresh worker sessions and waits
@@ -474,8 +476,22 @@ The controller also supplies a trusted `workspace` on each named child creation.
 Omnigent binds the child's runtime and OS tools to that directory before its
 first turn. A continuation cannot change an existing child's workspace.
 Worker briefs supply an explicit `cd` prefix for native shell calls because native
-hooks omit `workdir`. Workers edit through `sys_os_write` and `sys_os_edit`;
-native `apply_patch` is not supported by this controller.
+hooks omit `workdir`. Workers use their harness's own tools; native harnesses do
+not get `sys_os_*`. The controller checks every file path before the tool runs:
+
+| Harness | Edits | Reads |
+| --- | --- | --- |
+| `codex-native` | `apply_patch` | Shell after the brief's `cd` prefix |
+| `claude-native` | `Write`, `Edit` | `Read`, `Glob`, `Grep`, shell |
+
+The controller parses each `apply_patch` and allows it only when every
+Add, Update, Delete, and Move-to path is absolute and inside the stage's
+candidate worktrees. `Write` and `Edit` follow the same rule. `Glob` and `Grep`
+need an absolute `path` and a relative pattern. Reviews and rechecks cannot edit.
+Exploration and comparison allow the exact brief commands plus plain `cat`,
+`head`, `tail`, `wc`, `ls`, and `sed -n 'N,Mp'` reads of absolute candidate,
+skill, or evidence paths. Both bundles set `tool_groups.journal: false`, so
+Omnigent's built-in journal and workflow tools do not reach them.
 
 Workers run as the local user with `os_env.sandbox.type: none`. Policy guards
 constrain declared paths, deny reviewer write tools, and reject publication commands. They are workflow controls, not a security sandbox

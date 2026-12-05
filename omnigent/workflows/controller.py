@@ -22,6 +22,7 @@ from omnigent.policies.builtins._shell import (
 )
 from omnigent.policies.builtins.github import github_policy
 from omnigent.policies.builtins.orchestration import blast_radius, read_only_os
+from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
 from omnigent.policies.builtins.working_dir import _GIT_VALUE_OPTS, block_working_dir_changes
 from omnigent.policies.schema import PolicyEvent, PolicyResponse, request_user_text
 from omnigent.stores import ConversationStore
@@ -153,6 +154,8 @@ def _github_permission(event: PolicyEvent) -> PolicyResponse | None:
 _RETIRED_STAGES = {"review-c", "fix-c", "verify-c", "final-b-standards", "final-b-spec"}
 REVIEW_ROLES = ("review-a", "review-b-standards", "review-b-spec")
 _REVIEW = {stage for stage in STAGES if stage.startswith(("review-", "verify-"))}
+_SHELL_TARGETS = {"sys_os_shell", "Bash", "exec_command", "shell_command"}
+_WRITE_TARGETS = {"sys_os_write", "sys_os_edit", "apply_patch"} | NATIVE_WRITE_TOOLS
 
 
 def _deny(reason: str) -> PolicyResponse:
@@ -603,6 +606,55 @@ def _worker_git_mutation(command: str, depth: int = 0) -> bool:
     return False
 
 
+_PATCH_HEADER = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$")
+_READ_COMMANDS = {"cat", "head", "tail", "wc", "ls", "sed"}
+
+
+def _patch_paths(args: Json) -> list[str] | None:
+    """Return every apply_patch target, or None when the patch cannot be parsed."""
+    changes = args.get("changes")
+    if isinstance(changes, list):
+        paths: list[str] = []
+        for change in changes:
+            if not isinstance(change, dict):
+                return None
+            kind = change.get("kind")
+            moved = kind.get("move_path", kind.get("movePath")) if isinstance(kind, dict) else None
+            paths += [p for p in (change.get("path"), moved) if isinstance(p, str) and p]
+        return paths or None
+    text = next(
+        (v for v in (args.get(k) for k in ("command", "patch", "input")) if isinstance(v, str)), ""
+    )
+    if "*** Begin Patch" not in text:
+        return None
+    paths = [m.group(1).strip() for line in text.splitlines() if (m := _PATCH_HEADER.match(line))]
+    return paths or None
+
+
+def _read_command_paths(command: str, workspaces: list[Path]) -> list[str] | None:
+    """Return the file arguments of a plain read command, or None for anything else."""
+    # ponytail: allowlist of simple readers; pipes, redirection and globs stay denied.
+    for root in workspaces:
+        command = command.removeprefix(f"cd {shlex.quote(str(root))} && ")
+    if re.search(r"[|;&<>$`\\\n(){}*?\[\]~!]", command):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if tokens[:1] == ["/usr/bin/env"]:
+        tokens = tokens[1:]
+    if not tokens or tokens[0] not in _READ_COMMANDS:
+        return None
+    args = tokens[1:]
+    if tokens[0] == "sed":
+        # Only `sed -n 'N[,M]p' FILE...`; other sed scripts can write or execute.
+        if args[:1] != ["-n"] or len(args) < 3 or not re.fullmatch(r"\d+(,\d+)?p", args[1]):
+            return None
+        return args[2:]
+    return [arg for arg in args if not arg.startswith("-") and not arg.isdigit()]
+
+
 def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyResponse:
     """Grant tools only to the recorded worker for the outstanding stage."""
     from omnigent.runtime import get_conversation_store
@@ -673,7 +725,8 @@ def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyR
     if not isinstance(args, dict):
         return _deny("Worker tool arguments must be an object")
     workspaces = _workspaces(_candidate({**state, "current": stage}))
-    command = str(args.get("command", args.get("cmd", "")))
+    shell = ("command" in args or "cmd" in args) and target != "apply_patch"
+    command = str(args.get("command", args.get("cmd", ""))) if shell else ""
     prefix_workspace = next(
         (root for root in workspaces if command.startswith(f"cd {shlex.quote(str(root))} && ")),
         None,
@@ -685,16 +738,29 @@ def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyR
     workspace = next((root for root in workspaces if directory.is_relative_to(root)), None)
     if workspace is None:
         return _deny("Worker workdir must stay in the candidate")
+    read_paths = None
     if stage in comparison.ANALYSIS_STAGES:
-        if "command" in args or "cmd" in args:
-            if target not in {"sys_os_shell", "Bash", "exec_command", "shell_command"} or args.get(
-                "command", args.get("cmd")
-            ) not in set().union(*(_analysis_commands(root) for root in workspaces)):
+        if shell:
+            exact = command in set().union(*(_analysis_commands(root) for root in workspaces))
+            read_paths = None if exact else _read_command_paths(command, workspaces)
+            if target not in _SHELL_TARGETS or (read_paths is None and not exact):
                 return _deny(
-                    "Exploration and comparison allow only the exact read commands in the brief"
+                    "Exploration and comparison allow only the exact read commands in the brief "
+                    "or plain cat/head/tail/wc/ls/sed -n reads of allowed absolute paths"
                 )
         elif target not in {"sys_os_read", "Read", "Glob", "Grep"}:
             return _deny("Exploration and comparison cannot implement, test, or delegate")
+    if target in {"Glob", "Grep"}:
+        pattern = str(args.get("pattern", "")) if target == "Glob" else str(args.get("glob", ""))
+        if (
+            not isinstance(args.get("path"), str)
+            or pattern.startswith(("/", "~"))
+            or (".." in Path(pattern).parts)
+        ):
+            return _deny(f"{target} needs an absolute candidate path and a relative pattern")
+    patch_paths = _patch_paths(args) if target == "apply_patch" else []
+    if patch_paths is None:
+        return _deny("apply_patch must be a patch with Add/Update/Delete File headers")
     skill_roots = [Path.home() / parent / "skills" for parent in (".agents", ".codex", ".claude")]
     skill_roots.append(Path.home() / ".codex/skills/.system")
     skill_paths = [
@@ -703,17 +769,20 @@ def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyR
         if root.is_dir()
         for installed in root.iterdir()
     ]
-    for key in ("path", "file_path", "notebook_path", "cwd", "workdir"):
-        path = args.get(key)
+    reader = target in {"sys_os_read", "Read"} or read_paths is not None
+    checked = [
+        (key, args.get(key)) for key in ("path", "file_path", "notebook_path", "cwd", "workdir")
+    ]
+    checked += [("path", path) for path in read_paths or []]
+    checked += [("patch", path) for path in patch_paths]
+    for key, path in checked:
         if isinstance(path, str):
             if not Path(path).is_absolute():
                 return _deny("Worker file and directory paths must be absolute")
             resolved = Path(path).resolve()
-            skill_read = target in {"sys_os_read", "Read"} and any(
-                resolved.is_relative_to(root) for root in skill_paths
-            )
+            skill_read = reader and any(resolved.is_relative_to(root) for root in skill_paths)
             evidence_read = (
-                target in {"sys_os_read", "Read"}
+                reader
                 and key in {"path", "file_path"}
                 and str(resolved) in state.get("definition", {}).get("evidence_files", [])
                 and resolved.is_file()
@@ -733,23 +802,25 @@ def _worker_policy(event: PolicyEvent, root_id: str, session_id: str) -> PolicyR
                     "Worker paths must stay in the candidate, installed skill files, "
                     "or approved read-only evidence files"
                 )
-    if target in {"sys_os_write", "sys_os_edit", "Write", "Edit", "apply_patch"}:
+    if target in _WRITE_TARGETS:
+        if stage.split("/")[-1] in _REVIEW:
+            return _deny("Reviews and rechecks cannot edit files")
         paths = [args.get(key) for key in ("path", "file_path", "notebook_path")]
-        if target == "apply_patch" or not any(
+        if target != "apply_patch" and not any(
             isinstance(path, str) and Path(path).is_absolute() for path in paths
         ):
-            return _deny("Use sys_os_write or sys_os_edit with an absolute candidate path")
-    if "command" in args or "cmd" in args:
+            return _deny("File edits need an absolute candidate path")
+    if target == "apply_patch":
+        return {"result": "ALLOW"}
+    if shell:
         cwd = args.get("workdir", args.get("cwd"))
-        command = str(args.get("command", args.get("cmd", "")))
         explicit_cd = prefix_workspace is not None
         if cwd != str(workspace) and not explicit_cd:
             return _deny("Shell calls must explicitly set the candidate workdir")
-    command = str(args.get("command", args.get("cmd", "")))
     if _worker_git_mutation(command) or re.search(r"\b(oc|kubectl)\b", command):
         return _deny("Workers cannot publish or rewrite Git history")
     policy_event: PolicyEvent = event
-    if "command" in args or "cmd" in args:
+    if shell:
         # Resolve the brief's exact cd prefix before checking relative Git paths.
         prefix = f"cd {shlex.quote(str(prefix_workspace or workspace))} && "
         shell_args = {**args, "command": command.removeprefix(prefix)}
@@ -866,8 +937,8 @@ def _brief(state: Json) -> str:
             "Verify the exact worktree and branch before any command. Start every shell "
             f"command with `cd {shlex.quote(candidate['workspace'])} &&`. "
             "Native hooks do not preserve workdir. Follow repository instructions. "
-            "Use sys_os_write or sys_os_edit with absolute candidate paths for edits; "
-            "native apply_patch is not supported by this controller.",
+            "Edit only with absolute candidate paths: Codex uses apply_patch, Claude uses "
+            "Write or Edit. Give Glob and Grep an absolute path.",
             "Work in every assigned repository needed for the task. Each assignment has its "
             "own worktree, branch, and fixed review baseline. Read its local instructions. "
             "Use that worktree's exact cd prefix. Reviews cover all assigned "

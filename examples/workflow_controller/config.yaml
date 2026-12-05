@@ -121,6 +121,8 @@ prompt: |
   publication commands yourself. For multiple repositories, supply publications
   keyed by additional repository ID, each with its own title and complete PR body.
   Report every returned commit and PR URL.
+tool_groups:
+  journal: false
 tools:
   agents: [worker]
   timeout: 86400

@@ -173,8 +173,14 @@ async def test_subset_rejection_revision_and_restart_require_fresh_approval(codi
 
 
 @pytest.mark.asyncio
-async def test_exploration_is_read_only_and_bound_to_repository(coding, monkeypatch):
+async def test_exploration_is_read_only_and_bound_to_repository(coding, monkeypatch, tmp_path):
     monkeypatch.setattr("omnigent.runtime.get_conversation_store", lambda: coding.store)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    skill = tmp_path / ".agents/skills/compare-solutions/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("skill")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("secret")
     await start(coding)
     dispatch = await coding.dispatch()
     child = coding.store.create_conversation(
@@ -214,6 +220,27 @@ async def test_exploration_is_read_only_and_bound_to_repository(coding, monkeypa
         ),
         ("spawn_agent", {"prompt": "Implement simple"}, PolicyAction.DENY),
         ("workflow_prepare", {}, PolicyAction.DENY),
+        ("Bash", {"command": f"cd /tmp/repository && cat {skill}"}, PolicyAction.ALLOW),
+        (
+            "Bash",
+            {"command": f"cd /tmp/repository && sed -n '1,80p' {skill} /tmp/repository/a.py"},
+            PolicyAction.ALLOW,
+        ),
+        (
+            "exec_command",
+            {"cmd": f"cat {skill}", "workdir": "/tmp/repository"},
+            PolicyAction.ALLOW,
+        ),
+        ("Bash", {"command": f"cd /tmp/repository && cat {secret}"}, PolicyAction.DENY),
+        ("Bash", {"command": f"cd /tmp/repository && cat {skill} > /tmp/x"}, PolicyAction.DENY),
+        ("Bash", {"command": f"cd /tmp/repository && sed -n '1p' -i {skill}"}, PolicyAction.DENY),
+        ("Bash", {"command": f"cd /tmp/repository && sed 'w /tmp/x' {skill}"}, PolicyAction.DENY),
+        ("Bash", {"command": "cd /tmp/repository && cat README.md"}, PolicyAction.DENY),
+        (
+            "apply_patch",
+            {"command": "*** Begin Patch\n*** Add File: /tmp/repository/x\n+x\n*** End Patch"},
+            PolicyAction.DENY,
+        ),
     ):
         verdict = await engine.evaluate(
             EvaluationContext(
